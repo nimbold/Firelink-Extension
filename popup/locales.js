@@ -76,7 +76,8 @@ const POPUP_LOCALES = Object.freeze({
       mediaOpenPage: "Open a normal web page, then try Fetch media again.",
       mediaSent: "Media page sent to Firelink.",
       noLinksTitle: "No Downloadable Links Found",
-      noLinksMessage: "The selection contains no downloadable links. Select links with actual download URLs and try again."
+      noLinksMessage: "The selection contains no downloadable links. Select links with actual download URLs and try again.",
+      unsupportedLinkMessage: "This link uses an unsupported scheme and cannot be downloaded."
     }
   },
   "zh-CN": {
@@ -156,7 +157,8 @@ const POPUP_LOCALES = Object.freeze({
       mediaOpenPage: "请先打开普通网页，然后重试“获取媒体”。",
       mediaSent: "媒体页面已发送到 Firelink。",
       noLinksTitle: "未找到可下载的链接",
-      noLinksMessage: "所选内容中没有可下载的链接。请选择包含实际下载地址的链接，然后重试。"
+      noLinksMessage: "所选内容中没有可下载的链接。请选择包含实际下载地址的链接，然后重试。",
+      unsupportedLinkMessage: "此链接使用不受支持的协议，无法下载。"
     }
   },
   he: {
@@ -236,7 +238,8 @@ const POPUP_LOCALES = Object.freeze({
       mediaOpenPage: "פתח דף אינטרנט רגיל ונסה שוב את \"אחזור מדיה\".",
       mediaSent: "דף המדיה נשלח ל-Firelink.",
       noLinksTitle: "לא נמצאו קישורים להורדה",
-      noLinksMessage: "הבחירה אינה מכילה קישורים להורדה. בחר קישורים עם כתובות הורדה ממשיות ונסה שוב."
+      noLinksMessage: "הבחירה אינה מכילה קישורים להורדה. בחר קישורים עם כתובות הורדה ממשיות ונסה שוב.",
+      unsupportedLinkMessage: "קישור זה משתמש בסכמה שאינה נתמכת ולא ניתן להוריד אותו."
     }
   },
   fa: {
@@ -316,7 +319,8 @@ const POPUP_LOCALES = Object.freeze({
       mediaOpenPage: "ابتدا یک صفحهٔ وب معمولی باز کنید و سپس دوباره «دریافت رسانه» را امتحان کنید.",
       mediaSent: "صفحهٔ رسانه به Firelink فرستاده شد.",
       noLinksTitle: "پیوند قابل دانلودی پیدا نشد",
-      noLinksMessage: "انتخاب شما پیوند قابل دانلودی ندارد. پیوندهایی با نشانی واقعی دانلود انتخاب کنید و دوباره تلاش کنید."
+      noLinksMessage: "انتخاب شما پیوند قابل دانلودی ندارد. پیوندهایی با نشانی واقعی دانلود انتخاب کنید و دوباره تلاش کنید.",
+      unsupportedLinkMessage: "این پیوند از پروتکل پشتیبانی‌نشده استفاده می‌کند و قابل دانلود نیست."
     }
   },
   uk: {
@@ -396,7 +400,8 @@ const POPUP_LOCALES = Object.freeze({
       mediaOpenPage: "Відкрийте звичайну вебсторінку й повторіть спробу «Отримати медіа».",
       mediaSent: "Медіасторінку надіслано до Firelink.",
       noLinksTitle: "Завантажуваних посилань не знайдено",
-      noLinksMessage: "У вибраному фрагменті немає завантажуваних посилань. Виберіть посилання зі справжніми адресами завантаження й повторіть спробу."
+      noLinksMessage: "У вибраному фрагменті немає завантажуваних посилань. Виберіть посилання зі справжніми адресами завантаження й повторіть спробу.",
+      unsupportedLinkMessage: "Це посилання використовує непідтримувану схему, тому його не можна завантажити."
     }
   },
   ru: {
@@ -476,7 +481,8 @@ const POPUP_LOCALES = Object.freeze({
       mediaOpenPage: "Сначала откройте обычную веб-страницу, затем повторите попытку «Получить медиа».",
       mediaSent: "Страница с медиа отправлена в Firelink.",
       noLinksTitle: "Ссылки для загрузки не найдены",
-      noLinksMessage: "В выделенном фрагменте нет ссылок для загрузки. Выберите ссылки с настоящими адресами загрузки и повторите попытку."
+      noLinksMessage: "В выделенном фрагменте нет ссылок для загрузки. Выберите ссылки с настоящими адресами загрузки и повторите попытку.",
+      unsupportedLinkMessage: "Эта ссылка использует неподдерживаемую схему и не может быть загружена."
     }
   }
 });

@@ -138,8 +138,10 @@ function callExtensionApi(target, methodName, args = []) {
 }
 
 const sendContextMenuHandoff = (urls, referer, options) => {
+  const keepAlivePort = connectMediaDiscoveryKeepAlive(options?.tabId);
   void sendToFirelink(urls, referer, options)
-    .catch(error => reportContextMenuHandoffFailure("context-menu", error));
+    .catch(error => reportContextMenuHandoffFailure("context-menu", error))
+    .finally(() => releaseMediaDiscoveryKeepAlive(keepAlivePort));
 };
 
 const settingsLoaded = new Promise(resolve => {
@@ -199,7 +201,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
       capturePolicyRevision += 1;
     }
     if (key === "language") {
-      void registerContextMenus();
+      void updateContextMenuTitles();
     }
   }
 });
@@ -223,60 +225,97 @@ function backgroundText(section, key, fallback) {
 
 let contextMenuRegistration = Promise.resolve();
 
-function registerContextMenus() {
+function buildContextMenuItems() {
+  const contextMenu = currentBackgroundCatalog().contextMenu || {};
+  return [
+    {
+      id: "download-with-firelink",
+      title: contextMenu.downloadLink || "Download with Firelink",
+      contexts: ["link"]
+    },
+    {
+      id: "download-selected-with-firelink",
+      title: contextMenu.downloadSelectedLinks || "Download selected links with Firelink",
+      contexts: ["selection"]
+    },
+    {
+      id: "fetch-media-with-firelink",
+      title: contextMenu.fetchMedia || "Fetch media with Firelink",
+      contexts: ["page", "link", "video", "audio"]
+    }
+  ];
+}
+
+function updateContextMenuTitles() {
   contextMenuRegistration = contextMenuRegistration
     .catch(() => {})
     .then(async () => {
-      if (!chrome.contextMenus?.removeAll || !chrome.contextMenus?.create) {
+      if (typeof chrome.contextMenus?.update !== "function") {
+        await registerContextMenusNow();
         return;
       }
-
-      const removed = await callExtensionApi(chrome.contextMenus, "removeAll");
-      if (!removed.ok) {
-        return;
-      }
-
-      const contextMenu = currentBackgroundCatalog().contextMenu || {};
-      const items = [
-        {
-          id: "download-with-firelink",
-          title: contextMenu.downloadLink || "Download with Firelink",
-          contexts: ["link"]
-        },
-        {
-          id: "download-selected-with-firelink",
-          title: contextMenu.downloadSelectedLinks || "Download selected links with Firelink",
-          contexts: ["selection"]
-        },
-        {
-          id: "fetch-media-with-firelink",
-          title: contextMenu.fetchMedia || "Fetch media with Firelink",
-          contexts: ["page", "link", "video", "audio"]
-        }
-      ];
-      const pendingCreates = [];
+      const items = buildContextMenuItems();
+      let needsFullRegister = false;
       for (const item of items) {
-        try {
-          const result = chrome.contextMenus.create(item, () => {
-            if (chrome.runtime?.lastError) {
-              console.error("Firelink context menu registration failed:", chrome.runtime.lastError);
-            }
-          });
-          if (result && typeof result.catch === "function") {
-            pendingCreates.push(result.catch(error => {
-              console.error("Firelink context menu registration failed:", error);
-            }));
-          }
-        } catch (error) {
-          console.error("Firelink context menu registration failed:", error);
+        const updated = await callExtensionApi(chrome.contextMenus, "update", [
+          item.id,
+          { title: item.title }
+        ]);
+        if (!updated.ok) {
+          needsFullRegister = true;
+          break;
         }
       }
-      await Promise.all(pendingCreates);
+      if (needsFullRegister) {
+        await registerContextMenusNow();
+      }
     });
   return contextMenuRegistration;
 }
 
-void settingsLoaded.then(registerContextMenus);
+async function registerContextMenusNow() {
+  if (!chrome.contextMenus?.removeAll || !chrome.contextMenus?.create) {
+    return;
+  }
+
+  const removed = await callExtensionApi(chrome.contextMenus, "removeAll");
+  if (!removed.ok) {
+    return;
+  }
+
+  const items = buildContextMenuItems();
+  const pendingCreates = [];
+  for (const item of items) {
+    try {
+      const result = chrome.contextMenus.create(item, () => {
+        if (chrome.runtime?.lastError) {
+          console.error("Firelink context menu registration failed:", chrome.runtime.lastError);
+        }
+      });
+      if (result && typeof result.catch === "function") {
+        pendingCreates.push(result.catch(error => {
+          console.error("Firelink context menu registration failed:", error);
+        }));
+      }
+    } catch (error) {
+      console.error("Firelink context menu registration failed:", error);
+    }
+  }
+  await Promise.all(pendingCreates);
+}
+
+function registerContextMenus() {
+  contextMenuRegistration = contextMenuRegistration
+    .catch(() => {})
+    .then(() => registerContextMenusNow());
+  return contextMenuRegistration;
+}
+
+void settingsLoaded.then(updateContextMenuTitles);
+
+chrome.runtime.onStartup?.addListener(() => {
+  void settingsLoaded.then(updateContextMenuTitles);
+});
 
 chrome.runtime.onInstalled.addListener(() => {
   void callExtensionApi(chrome.storage?.local, "get", [SETTINGS_KEYS]).then(({ ok, value }) => {
@@ -296,6 +335,20 @@ chrome.runtime.onInstalled.addListener(() => {
   });
   void settingsLoaded.then(registerContextMenus);
 });
+
+function isValidMagnetURL(url) {
+  if (!url || url.protocol !== "magnet:") {
+    return false;
+  }
+  if (url.username || url.password || url.hostname || url.port || url.hash) {
+    return false;
+  }
+  const xtValues = url.searchParams.getAll("xt");
+  return xtValues.some(xt =>
+    /^urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})$/i.test(xt)
+    || /^urn:btmh:1220[a-f0-9]{64}$/i.test(xt)
+  );
+}
 
 function normalizeURL(rawURL, { trimTextDecorations = false } = {}) {
   if (typeof rawURL !== "string") {
@@ -319,7 +372,13 @@ function normalizeURL(rawURL, { trimTextDecorations = false } = {}) {
 
   try {
     const url = new URL(trimmed);
-    return ALLOWED_SCHEMES.has(url.protocol) ? url.href : null;
+    if (!ALLOWED_SCHEMES.has(url.protocol)) {
+      return null;
+    }
+    if (url.protocol === "magnet:") {
+      return isValidMagnetURL(url) ? url.href : null;
+    }
+    return url.hostname ? url.href : null;
   } catch (error) {
     return null;
   }
@@ -634,7 +693,11 @@ function handleMediaDocumentIdentityPort(port) {
 
     const session = tabId === null ? null : activeMediaDiscoverySessions.get(tabId);
     if (session?.identityNonce === nonce) {
-      bindMediaDiscoveryDocument(session, documentId, frameId, windowId);
+      if (!documentId && frameId === 0) {
+        finishMediaDiscoverySession(session);
+      } else {
+        bindMediaDiscoveryDocument(session, documentId, frameId, windowId);
+      }
     }
 
     const pending = pendingMediaDocumentIdentityRequests.get(nonce);
@@ -1066,11 +1129,13 @@ function startMediaDiscoverySession(options = {}) {
   const existing = activeMediaDiscoverySessions.get(tabId);
   if (existing && !existing.closed) {
     const requestedWindowId = mediaDiscoveryWindowId(options.windowId);
-    if (existing.windowId === requestedWindowId && existing.fallbackURL === fallbackURL) {
+    if (existing.windowId === requestedWindowId
+      && existing.fallbackURL === fallbackURL
+      && !(options.replaceCompletedInitialSession === true && existing.initialSettled)) {
       return existing;
     }
-    // A delayed tabs.onUpdated notification must not let a new Fetch media
-    // action reuse a session belonging to a different page in the same tab.
+    // A delayed tabs.onUpdated notification or an explicit user re-click must
+    // not reuse an old discovery session.
     cancelMediaDiscoverySession(existing);
   }
 
@@ -1251,7 +1316,10 @@ if (chrome.tabs?.onUpdated?.addListener) {
 }
 
 if (chrome.tabs?.onRemoved?.addListener) {
-  chrome.tabs.onRemoved.addListener(tabId => cancelMediaDiscoveryForTab(tabId));
+  chrome.tabs.onRemoved.addListener(tabId => {
+    launchOriginTabByLaunchTabId.delete(tabId);
+    cancelMediaDiscoveryForTab(tabId);
+  });
 }
 
 if (chrome.tabs?.onActivated?.addListener) {
@@ -1335,42 +1403,79 @@ function notifyNoSelectedLinks() {
   );
 }
 
-function createLaunchTab() {
+const launchOriginTabByLaunchTabId = new Map();
+
+async function createLaunchTab() {
   creatingLaunchTabCount += 1;
-  return callExtensionApi(chrome.tabs, "create", [{ url: LAUNCH_URL, active: true }])
-    .then(result => {
-      const tabId = result.ok ? mediaDiscoveryTabId(result.value?.id) : null;
-      if (tabId !== null) {
-        activeLaunchTabIds.add(tabId);
+  try {
+    let openerTabId = null;
+    let openerWindowId = null;
+    if (chrome.tabs?.query) {
+      const activeResult = await callExtensionApi(chrome.tabs, "query", [{
+        active: true,
+        currentWindow: true
+      }]);
+      const activeTab = activeResult.ok && Array.isArray(activeResult.value)
+        ? activeResult.value[0]
+        : null;
+      const candidateId = mediaDiscoveryTabId(activeTab?.id);
+      const candidateWindowId = mediaDiscoveryWindowId(activeTab?.windowId);
+      if (candidateId !== null && !activeLaunchTabIds.has(candidateId) && candidateWindowId !== null) {
+        openerTabId = candidateId;
+        openerWindowId = candidateWindowId;
       }
-      return tabId;
-    })
-    .finally(() => {
-      creatingLaunchTabCount = Math.max(0, creatingLaunchTabCount - 1);
-      if (creatingLaunchTabCount === 0) {
-        // Preserve real tab switches observed during creation. Switching
-        // away invalidates discovery even if the initiating tab regains focus.
-        for (const [session, activatedTabs] of deferredActivationSessions) {
-          if (activeMediaDiscoverySessions.get(session.tabId) !== session) continue;
-          if ([...activatedTabs].some(activeTabId => !activeLaunchTabIds.has(activeTabId))) {
-            cancelMediaDiscoverySession(session);
-          }
+    }
+    const createProps = openerTabId !== null
+      ? { url: LAUNCH_URL, active: true, openerTabId, windowId: openerWindowId }
+      : { url: LAUNCH_URL, active: true };
+    let result = await callExtensionApi(chrome.tabs, "create", [createProps]);
+    if (!result.ok && openerTabId !== null) {
+      openerTabId = null;
+      result = await callExtensionApi(chrome.tabs, "create", [{ url: LAUNCH_URL, active: true }]);
+    }
+    const tabId = result.ok ? mediaDiscoveryTabId(result.value?.id) : null;
+    if (tabId !== null) {
+      activeLaunchTabIds.add(tabId);
+      if (openerTabId !== null) {
+        launchOriginTabByLaunchTabId.set(tabId, openerTabId);
+      }
+    }
+    return tabId;
+  } finally {
+    creatingLaunchTabCount = Math.max(0, creatingLaunchTabCount - 1);
+    if (creatingLaunchTabCount === 0) {
+      // Preserve real tab switches observed during creation. Switching
+      // away invalidates discovery even if the initiating tab regains focus.
+      for (const [session, activatedTabs] of deferredActivationSessions) {
+        if (activeMediaDiscoverySessions.get(session.tabId) !== session) continue;
+        if ([...activatedTabs].some(activeTabId => !activeLaunchTabIds.has(activeTabId))) {
+          cancelMediaDiscoverySession(session);
         }
-        deferredActivationSessions.clear();
       }
-    });
+      deferredActivationSessions.clear();
+    }
+  }
 }
 
-function closeLaunchTab(tabId) {
+async function closeLaunchTab(tabId) {
   if (tabId === null || tabId === undefined) {
-    return Promise.resolve();
+    return;
   }
-  if (!chrome.tabs?.remove) {
+  const openerTabId = launchOriginTabByLaunchTabId.get(tabId) ?? null;
+  launchOriginTabByLaunchTabId.delete(tabId);
+  try {
+    if (openerTabId !== null && chrome.tabs?.update && chrome.tabs?.get) {
+      const launchTabResult = await callExtensionApi(chrome.tabs, "get", [tabId]).catch(() => ({ ok: false }));
+      if (launchTabResult.ok && launchTabResult.value?.active === true) {
+        await callExtensionApi(chrome.tabs, "update", [openerTabId, { active: true }]).catch(() => {});
+      }
+    }
+    if (chrome.tabs?.remove) {
+      await callExtensionApi(chrome.tabs, "remove", [tabId]);
+    }
+  } finally {
     activeLaunchTabIds.delete(tabId);
-    return Promise.resolve();
   }
-  return callExtensionApi(chrome.tabs, "remove", [tabId])
-    .finally(() => { activeLaunchTabIds.delete(tabId); });
 }
 
 function delay(ms) {
@@ -3334,7 +3439,8 @@ function resolveMediaFetchTarget(tab, requestedURL, options = {}) {
     keepAlivePort: options._mediaDiscoveryKeepAlivePort,
     canonicalURL: canonicalPageURL,
     fallbackURL: requestedURL,
-    fallbackReferer: canonicalPageURL || requestedURL
+    fallbackReferer: canonicalPageURL || requestedURL,
+    replaceCompletedInitialSession: options.replaceCompletedInitialSession === true
   });
   return {
     handoffId: session.handoffId || handoffId,
@@ -3367,25 +3473,31 @@ function fetchMediaForTab(tab, options = {}) {
     }
   }
 
-  const promise = fetchMediaForTabInternal(tab, options);
+  const promise = fetchMediaForTabInternal(tab, {
+    ...options,
+    replaceCompletedInitialSession: true
+  });
   if (requestKey === null) {
     return promise;
   }
 
-  activeMediaFetchHandoffs.set(requestKey, promise);
   const clear = () => {
-    if (activeMediaFetchHandoffs.get(requestKey) === promise) {
+    if (activeMediaFetchHandoffs.get(requestKey) === tracked) {
       activeMediaFetchHandoffs.delete(requestKey);
     }
   };
-  void promise.then(result => {
-    if (result?.discoveryDone?.then) {
-      void result.discoveryDone.then(clear, clear);
-      return;
+  const tracked = promise.then(
+    result => {
+      clear();
+      return result;
+    },
+    error => {
+      clear();
+      throw error;
     }
-    clear();
-  }, clear);
-  return promise;
+  );
+  activeMediaFetchHandoffs.set(requestKey, tracked);
+  return tracked;
 }
 
 function connectMediaDiscoveryKeepAlive(tabId) {
@@ -3825,12 +3937,17 @@ function contextMenuFrameId(info) {
     : 0;
 }
 
+function contextMenuReferer(info, tab) {
+  return info?.frameUrl || info?.pageUrl || tab?.url || "";
+}
+
 function sendSelectionTextLinks(info, tab, selectionText = info?.selectionText) {
   const urls = extractURLsFromText(selectionText);
   if (urls.length === 0) {
     return urls;
   }
-  sendContextMenuHandoff(urls, tab?.url || "", {
+  sendContextMenuHandoff(urls, contextMenuReferer(info, tab), {
+    tabId: tab?.id,
     cookieStoreId: tab?.cookieStoreId,
     incognito: tab?.incognito === true,
     batch: true,
@@ -3859,7 +3976,8 @@ function handleSelectedLinkResponse(response, info, tab, frameId, reason) {
       response.links.length,
       "anchor-links"
     );
-    sendContextMenuHandoff(response.links, tab?.url || "", {
+    sendContextMenuHandoff(response.links, contextMenuReferer(info, tab), {
+      tabId: tab?.id,
       cookieStoreId: tab?.cookieStoreId,
       incognito: tab?.incognito === true,
       batch: true,
@@ -3973,7 +4091,20 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   }
   if (info.menuItemId === "download-with-firelink") {
     if (info.linkUrl) {
-      sendContextMenuHandoff([info.linkUrl], tab?.url || "", {
+      const normalizedLink = normalizeURL(info.linkUrl);
+      if (!normalizedLink) {
+        notify(
+          backgroundText("notifications", "noLinksTitle", "No downloadable links found"),
+          backgroundText(
+            "notifications",
+            "unsupportedLinkMessage",
+            "This link uses an unsupported scheme and cannot be downloaded."
+          )
+        );
+        return;
+      }
+      sendContextMenuHandoff([normalizedLink], contextMenuReferer(info, tab), {
+        tabId: tab?.id,
         cookieStoreId: tab?.cookieStoreId,
         incognito: tab?.incognito === true
       });
@@ -3983,17 +4114,21 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 
   if (info.menuItemId === "fetch-media-with-firelink") {
     const isMediaElement = info.mediaType === "video" || info.mediaType === "audio";
-    const selectedSource = isMediaElement ? info.srcUrl : info.linkUrl || info.srcUrl;
-    const directMediaSource = normalizePageMediaURL(selectedSource);
+    const rawSelectedSource = isMediaElement ? info.srcUrl : info.linkUrl || info.srcUrl;
+    const directMediaSource = normalizePageMediaURL(rawSelectedSource);
+    const frameFallbackSource = !directMediaSource && contextMenuFrameId(info) > 0
+      ? normalizePageMediaURL(info.frameUrl)
+      : null;
+    const selectedSource = directMediaSource || frameFallbackSource || rawSelectedSource;
     void fetchMediaForTab(tab, {
       // Browser context-menu data can contain both values when a media
       // element is nested in a link. In video/audio contexts the selected
       // element's source is the user's media intent; a blob source still
-      // falls back to page discovery. Only treat an HTTP(S) target as a
+      // falls back to frame/page discovery. Only treat an HTTP(S) target as a
       // direct source; non-HTTP(S) links (e.g. javascript:, magnet:) must
       // fall back to canonical page discovery.
       srcUrl: selectedSource,
-      preferSrcUrl: Boolean(directMediaSource),
+      preferSrcUrl: Boolean(directMediaSource || frameFallbackSource),
       notifyOnSuccess: true
     }).catch(error => reportContextMenuHandoffFailure("media context-menu", error));
     return;

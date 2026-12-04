@@ -6048,3 +6048,78 @@ test("future-skewed completed torrent replayed on startup does not open launch t
   assert.deepEqual(fixture.downloadActions, []);
   assert.equal(fixture.getPendingCaptures()["705"], undefined);
 });
+
+test("normalizeURL rejects malformed magnet and empty-host URLs while accepting valid v1/v2 magnets", () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  assert.equal(vm.runInContext('normalizeURL("magnet:")', fixture.context), null);
+  assert.equal(vm.runInContext('normalizeURL("magnet:?dn=test")', fixture.context), null);
+  assert.equal(vm.runInContext('normalizeURL("sftp://")', fixture.context), null);
+  assert.equal(vm.runInContext('normalizeURL("sftp:foo")', fixture.context), null);
+  assert.equal(
+    vm.runInContext('normalizeURL("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")', fixture.context),
+    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+  );
+  assert.equal(
+    vm.runInContext('normalizeURL("magnet:?xt=urn:btmh:1220" + "a".repeat(64))', fixture.context),
+    "magnet:?xt=urn:btmh:1220" + "a".repeat(64)
+  );
+});
+
+test("re-clicking Fetch media after initial handoff settles starts a new handoff", async () => {
+  const clock = createFakeDiscoveryClock();
+  let handoffCount = 0;
+  const fixture = createBackgroundContext(async () => {
+    handoffCount += 1;
+    return { ok: true };
+  }, {
+    Date: clock.Date,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout
+  });
+
+  const first = await vm.runInContext(
+    'fetchMediaForTab({ id: 91, url: "https://example.com/watch" }, { notifyOnFailure: false })',
+    fixture.context
+  );
+  assert.equal(first.accepted, true);
+  assert.equal(handoffCount, 1);
+
+  const second = await vm.runInContext(
+    'fetchMediaForTab({ id: 91, url: "https://example.com/watch" }, { notifyOnFailure: false })',
+    fixture.context
+  );
+  assert.equal(second.accepted, true);
+  assert.equal(handoffCount, 2);
+
+  await clock.advance(8000);
+  await second.discoveryDone;
+});
+
+test("download-with-firelink notifies on unsupported schemes and prefers frameUrl as referer", async () => {
+  const payloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  });
+
+  fixture.listeners.contextMenu(
+    { menuItemId: "download-with-firelink", linkUrl: "javascript:void(0)" },
+    { id: 1, url: "https://example.com/page" }
+  );
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(payloads.length, 0);
+  assert.equal(fixture.createdNotifications.length, 1);
+
+  fixture.listeners.contextMenu(
+    {
+      menuItemId: "download-with-firelink",
+      linkUrl: "https://cdn.example/file.zip",
+      frameUrl: "https://player.example/embed",
+      pageUrl: "https://example.com/page"
+    },
+    { id: 1, url: "https://example.com/page" }
+  );
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].referer, "https://player.example/embed");
+});

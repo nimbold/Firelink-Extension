@@ -9,7 +9,7 @@
   const maxTorrentBytes = 16 * 1024 * 1024;
   const localTorrentReadTimeoutMs = 10_000;
   const maxSelectionLinks = 200;
-  const selectionSnapshotMaxAgeMs = 5_000;
+  const selectionSnapshotMaxAgeMs = 30_000;
   const automaticTorrentHandoffTimeoutMs = 25_000;
   const mediaSnapshotMessageAction = "collectMediaSnapshotV1";
   const mediaDocumentIdentityPort = "firelink-media-document-v1";
