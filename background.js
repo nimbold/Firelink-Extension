@@ -2071,9 +2071,26 @@ async function runLaunchSession(session) {
     if (tabId === null) {
       throw new Error("Firelink protocol is not registered");
     }
-    await waitForFirelink(session.entries[0].token, session.entries[0].deadline);
 
-    let index = 0;
+    let startIndex = 0;
+    let ready = false;
+    while (startIndex < session.entries.length && !ready) {
+      const candidate = session.entries[startIndex];
+      try {
+        await waitForFirelink(candidate.token, candidate.deadline);
+        ready = true;
+      } catch (error) {
+        candidate.result = false;
+        launchError = error;
+        startIndex += 1;
+      }
+    }
+    if (!ready) {
+      launchFailed = true;
+      throw launchError || new Error("Firelink could not be reached");
+    }
+
+    let index = startIndex;
     while (index < session.entries.length) {
       const entry = session.entries[index];
       try {

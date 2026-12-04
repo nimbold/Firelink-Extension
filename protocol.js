@@ -6,6 +6,7 @@
   const SERVER_HEADER_VALUE = "1";
   const PROTOCOL_VERSION_HEADER = "X-Firelink-Protocol-Version";
   const CLIENT_NONCE_HEADER = "X-Firelink-Client-Nonce";
+  const NONCE_SIGNED_HEADER = "X-Firelink-Nonce-Signed";
   const SERVER_PROOF_HEADER = "X-Firelink-Server-Proof";
   const SERVER_PORT_HEADER = "X-Firelink-Server-Port";
   const SERVER_SESSION_HEADER = "X-Firelink-Server-Session";
@@ -60,9 +61,21 @@
       .join("");
   }
 
-  async function generateHMAC(token, timestamp, body, serverSession = "") {
-    const sessionBinding = serverSession ? `\n${serverSession}\n` : "";
-    return generateHMACMessage(token, timestamp + sessionBinding + body);
+  async function generateHMAC(
+    token,
+    timestamp,
+    body,
+    serverSession = "",
+    clientNonce = ""
+  ) {
+    const nonceBinding = clientNonce ? `\n${clientNonce}` : "";
+    const sessionBinding = serverSession
+      ? `\n${serverSession}\n`
+      : (clientNonce ? "\n" : "");
+    return generateHMACMessage(
+      token,
+      timestamp + nonceBinding + sessionBinding + body
+    );
   }
 
   async function generateServerProof(token, timestamp, nonce, port) {
@@ -159,7 +172,17 @@
     const serverSession = typeof options.serverSession === "string"
       ? options.serverSession
       : "";
-    const signature = await generateHMAC(token, timestamp, body, serverSession);
+    const clientNonce = typeof options.clientNonce === "string"
+      ? options.clientNonce
+      : "";
+    const useSignedNonce = Boolean(clientNonce) && options.nonceSigned === true;
+    const signature = await generateHMAC(
+      token,
+      timestamp,
+      body,
+      serverSession,
+      useSignedNonce ? clientNonce : ""
+    );
     const controller = options.controller || new AbortController();
     const timeout = setTimeout(
       () => controller.abort(),
@@ -170,8 +193,11 @@
       "X-Firelink-Signature": signature,
       "X-Firelink-Timestamp": timestamp
     };
-    if (options.clientNonce) {
-      headers[CLIENT_NONCE_HEADER] = options.clientNonce;
+    if (clientNonce) {
+      headers[CLIENT_NONCE_HEADER] = clientNonce;
+    }
+    if (useSignedNonce) {
+      headers[NONCE_SIGNED_HEADER] = "1";
     }
     if (serverSession) {
       headers[SERVER_SESSION_HEADER] = serverSession;
@@ -196,14 +222,25 @@
   }
 
   async function probePort(port, token, controller) {
-    const timestamp = nextRequestTimestamp();
+    let timestamp = nextRequestTimestamp();
     const nonce = generateNonce();
-    const response = await requestAtPort(port, "/ping", token, {
+    let response = await requestAtPort(port, "/ping", token, {
       controller,
       timestamp,
       clientNonce: nonce,
+      nonceSigned: true,
       timeoutMs: DISCOVERY_TIMEOUT_MS
     });
+    if (response.status === 403 && isFirelinkResponse(response)) {
+      timestamp = nextRequestTimestamp();
+      response = await requestAtPort(port, "/ping", token, {
+        controller,
+        timestamp,
+        clientNonce: nonce,
+        nonceSigned: false,
+        timeoutMs: DISCOVERY_TIMEOUT_MS
+      });
+    }
     await verifyServerProof(response, token, timestamp, nonce, port);
     const serverSession = response.headers.get(SERVER_SESSION_HEADER) || "";
     if (serverSession && !/^[a-f0-9]{32}$/i.test(serverSession)) {

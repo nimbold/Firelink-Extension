@@ -720,3 +720,54 @@ test("marks an unauthenticated media-discovery response as possibly admitted", a
     global.fetch = originalFetch;
   }
 });
+
+test("signs X-Firelink-Client-Nonce on /ping and falls back to legacy on 403", async () => {
+  const originalFetch = global.fetch;
+  const { signedFetch, generateHMAC } = loadProtocol();
+  const seenPings = [];
+
+  global.fetch = async (url, options = {}) => {
+    if (url.endsWith("/ping")) {
+      seenPings.push({ url, headers: options.headers });
+      if (url === "http://127.0.0.1:6412/ping" && options.headers["X-Firelink-Nonce-Signed"] === "1") {
+        return new Response(null, {
+          status: 403,
+          headers: {
+            "X-Firelink-Server": "1",
+            "X-Firelink-Protocol-Version": "7"
+          }
+        });
+      }
+      if (url === "http://127.0.0.1:6412/ping") {
+        return firelinkResponseForRequest(url, options, { protocolVersion: 7 });
+      }
+      throw new TypeError("Connection refused");
+    }
+    return firelinkResponseForRequest(url, options, { protocolVersion: 7 });
+  };
+
+  try {
+    await signedFetch("/download", "secret", {
+      method: "POST",
+      payload: { urls: ["https://example.com/file.zip"] }
+    });
+    assert.ok(seenPings.length >= 2);
+    const first = seenPings.find(
+      req => req.url === "http://127.0.0.1:6412/ping" && req.headers["X-Firelink-Nonce-Signed"] === "1"
+    ).headers;
+    assert.equal(
+      first["X-Firelink-Signature"],
+      await generateHMAC("secret", first["X-Firelink-Timestamp"], "", "", first["X-Firelink-Client-Nonce"])
+    );
+    const fallback = seenPings.find(
+      req => req.url === "http://127.0.0.1:6412/ping" && req.headers["X-Firelink-Nonce-Signed"] === undefined
+    );
+    assert.ok(fallback, "must fall back to legacy unsigned-nonce signature on 403");
+    assert.equal(
+      fallback.headers["X-Firelink-Signature"],
+      await generateHMAC("secret", fallback.headers["X-Firelink-Timestamp"], "", "")
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
