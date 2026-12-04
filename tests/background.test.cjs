@@ -5881,3 +5881,170 @@ test("download-with-firelink context menu sends magnet link to Add window withou
   });
   assert.deepEqual(JSON.parse(JSON.stringify(fixture.cookieQueries)), []);
 });
+
+test("historical completed torrent replayed on startup does not open launch tab", async () => {
+  let handoffCalls = 0;
+  const oldTime = new Date(Date.now() - 60_000).toISOString();
+  const fixture = createBackgroundContext(async () => {
+    handoffCalls += 1;
+    throw { code: "unreachable", serverReached: false, requestMayHaveBeenSent: false };
+  }, {
+    downloadsById: {
+      701: {
+        id: 701,
+        url: "https://example.com/old-release.torrent",
+        state: "complete",
+        paused: false,
+        filename: "C:\\Users\\test\\Downloads\\old-release.torrent",
+        startTime: oldTime,
+        endTime: oldTime
+      }
+    }
+  });
+
+  await fixture.listeners.downloadCreated({
+    id: 701,
+    url: "https://example.com/old-release.torrent",
+    referrer: "https://example.com/downloads",
+    state: "complete",
+    paused: false,
+    filename: "C:\\Users\\test\\Downloads\\old-release.torrent",
+    startTime: oldTime,
+    endTime: oldTime
+  });
+
+  assert.equal(handoffCalls, 0);
+  assert.equal(fixture.createdTabs.length, 0);
+  assert.deepEqual(fixture.downloadActions, []);
+  assert.equal(fixture.getPendingCaptures()["701"], undefined);
+});
+
+test("historical paused download replayed on startup does not open launch tab or pause", async () => {
+  let handoffCalls = 0;
+  const oldTime = new Date(Date.now() - 60_000).toISOString();
+  const fixture = createBackgroundContext(async () => {
+    handoffCalls += 1;
+    throw { code: "unreachable", serverReached: false, requestMayHaveBeenSent: false };
+  }, {
+    downloadsById: {
+      702: {
+        id: 702,
+        url: "https://example.com/old-archive.zip",
+        state: "in_progress",
+        paused: true,
+        filename: "C:\\Users\\test\\Downloads\\old-archive.zip",
+        startTime: oldTime
+      }
+    }
+  });
+
+  await fixture.listeners.downloadCreated({
+    id: 702,
+    url: "https://example.com/old-archive.zip",
+    referrer: "https://example.com/downloads",
+    state: "in_progress",
+    paused: true,
+    filename: "C:\\Users\\test\\Downloads\\old-archive.zip",
+    startTime: oldTime
+  });
+
+  assert.equal(handoffCalls, 0);
+  assert.equal(fixture.createdTabs.length, 0);
+  assert.deepEqual(fixture.downloadActions, []);
+  assert.equal(fixture.getPendingCaptures()["702"], undefined);
+});
+
+test("already-interrupted non-paused download onCreated is ignored immediately", async () => {
+  let handoffCalls = 0;
+  const fixture = createBackgroundContext(async () => {
+    handoffCalls += 1;
+    return { ok: true };
+  });
+
+  await fixture.listeners.downloadCreated({
+    id: 703,
+    url: "https://example.com/cancelled.zip",
+    referrer: "https://example.com/downloads",
+    state: "interrupted",
+    paused: false,
+    filename: "C:\\Users\\test\\Downloads\\cancelled.zip"
+  });
+
+  assert.equal(handoffCalls, 0);
+  assert.equal(fixture.createdTabs.length, 0);
+  assert.deepEqual(fixture.downloadActions, []);
+  assert.equal(fixture.getPendingCaptures()["703"], undefined);
+});
+
+test("freshly completed torrent within startup window is still handed off", async () => {
+  let payload = null;
+  const recentTime = new Date(Date.now() - 1000).toISOString();
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payload = request.payload;
+    return { ok: true };
+  }, {
+    downloadsById: {
+      704: {
+        id: 704,
+        url: "https://example.com/fresh-release.torrent",
+        state: "complete",
+        paused: false,
+        filename: "C:\\Users\\test\\Downloads\\fresh-release.torrent",
+        startTime: recentTime,
+        endTime: recentTime
+      }
+    }
+  });
+
+  await fixture.listeners.downloadCreated({
+    id: 704,
+    url: "https://example.com/fresh-release.torrent",
+    referrer: "https://example.com/downloads",
+    state: "complete",
+    paused: false,
+    filename: "C:\\Users\\test\\Downloads\\fresh-release.torrent",
+    startTime: recentTime,
+    endTime: recentTime
+  });
+
+  assert.equal(payload?.torrent, true);
+  assert.deepEqual(fixture.downloadActions, []);
+  assert.equal(fixture.getPendingCaptures()["704"], undefined);
+});
+
+test("future-skewed completed torrent replayed on startup does not open launch tab", async () => {
+  let handoffCalls = 0;
+  const futureTime = new Date(Date.now() + 60_000).toISOString();
+  const fixture = createBackgroundContext(async () => {
+    handoffCalls += 1;
+    throw { code: "unreachable", serverReached: false, requestMayHaveBeenSent: false };
+  }, {
+    downloadsById: {
+      705: {
+        id: 705,
+        url: "https://example.com/skewed-release.torrent",
+        state: "complete",
+        paused: false,
+        filename: "C:\\Users\\test\\Downloads\\skewed-release.torrent",
+        startTime: futureTime,
+        endTime: futureTime
+      }
+    }
+  });
+
+  await fixture.listeners.downloadCreated({
+    id: 705,
+    url: "https://example.com/skewed-release.torrent",
+    referrer: "https://example.com/downloads",
+    state: "complete",
+    paused: false,
+    filename: "C:\\Users\\test\\Downloads\\skewed-release.torrent",
+    startTime: futureTime,
+    endTime: futureTime
+  });
+
+  assert.equal(handoffCalls, 0);
+  assert.equal(fixture.createdTabs.length, 0);
+  assert.deepEqual(fixture.downloadActions, []);
+  assert.equal(fixture.getPendingCaptures()["705"], undefined);
+});

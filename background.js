@@ -21,6 +21,7 @@ const LAUNCH_COOLDOWN_MS = 60000;
 const CAPTURE_FILENAME_SETTLE_TIMEOUT_MS = 2500;
 const CAPTURE_PAUSE_SETTLE_TIMEOUT_MS = 2500;
 const CAPTURE_PAUSE_SETTLE_INTERVAL_MS = 50;
+const HISTORICAL_DOWNLOAD_MAX_AGE_MS = 15_000;
 const TORRENT_CAPTURE_PROTOCOL_VERSION = 5;
 const TORRENT_BINARY_CAPTURE_PROTOCOL_VERSION = 6;
 const MAX_TORRENT_BYTES = 16 * 1024 * 1024;
@@ -1669,6 +1670,43 @@ function isTerminalDownload(downloadItem) {
   // interrupted items as terminal prevents the handoff and strands the
   // browser download in the paused state.
   return downloadItem?.state === "interrupted" && downloadItem.paused !== true;
+}
+
+function parseDownloadTimestampMs(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return null;
+    }
+    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      return Number.isFinite(numeric) ? numeric : null;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function isHistoricalDownloadOnCreated(downloadItem, now = Date.now()) {
+  if (!downloadItem || typeof downloadItem !== "object") {
+    return false;
+  }
+  if (downloadItem.state === "interrupted" && downloadItem.paused !== true) {
+    return true;
+  }
+  const startTimeMs = parseDownloadTimestampMs(downloadItem.startTime);
+  if (startTimeMs !== null && Math.abs(now - startTimeMs) > HISTORICAL_DOWNLOAD_MAX_AGE_MS) {
+    return true;
+  }
+  const endTimeMs = parseDownloadTimestampMs(downloadItem.endTime);
+  if (endTimeMs !== null && Math.abs(now - endTimeMs) > HISTORICAL_DOWNLOAD_MAX_AGE_MS) {
+    return true;
+  }
+  return false;
 }
 
 function isTerminalDownloadChange(change) {
@@ -4185,6 +4223,9 @@ chrome.downloads.onChanged.addListener(change => {
 chrome.downloads.onCreated.addListener(async downloadItem => {
   if (!downloadItem || typeof downloadItem !== "object"
     || !Number.isSafeInteger(downloadItem.id) || downloadItem.id < 0) {
+    return;
+  }
+  if (isHistoricalDownloadOnCreated(downloadItem)) {
     return;
   }
   const session = beginAutomaticCapture(downloadItem?.id);
