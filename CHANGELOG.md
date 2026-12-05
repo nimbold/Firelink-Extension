@@ -2,6 +2,28 @@
 
 All notable changes to Firelink Companion will be documented in this file.
 
+## [2.2.6] - 2026-12-05
+
+This patch makes browser capture, embedded media, and handoffs more reliable.
+
+### Improvements
+
+- Tie signed requests to the current Firelink session while keeping compatibility with older paired desktop builds.
+- Use the embedded frame as the source for context-menu handoffs when available, keep link selections available for 30 seconds, and show feedback when a link type is unsupported.
+- Fall back sooner to the page or frame on browsers that cannot identify the current document. Direct media links still go straight to Firelink.
+
+### Fixes
+
+- Skip old downloads replayed when the browser starts, including paused or completed Torrent entries. Fresh eligible downloads are still captured.
+- Keep later browser captures queued if the first handoff fails while Firelink is starting.
+- Keep context-menu actions alive while handoffs finish and update translated labels without rebuilding menus on browser wake.
+- Let you use **Fetch media** again after the initial handoff and restore focus to the original tab when the temporary launcher closes.
+- Reject incomplete magnet links and network URLs without a host before sending them to Firelink.
+
+### Compatibility
+
+- Pair Companion 2.2.6 with [Firelink 1.5.3](https://github.com/nimbold/Firelink/releases/tag/v1.5.3).
+
 ## [2.2.5] - 2026-11-24
 
 This patch release pairs with [Firelink 1.5.2](https://github.com/nimbold/Firelink/releases/tag/v1.5.2) and updates documentation and compatibility metadata with no functional extension changes since 2.2.4.

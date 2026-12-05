@@ -20,11 +20,11 @@ Captured links open Firelink's Add window first. You can review them before star
 
 ## Status
 
-Firelink Companion `2.2.5` is the latest release and pairs with [Firelink `1.5.2`](https://github.com/nimbold/Firelink/releases/tag/v1.5.2).
+Firelink Companion `2.2.6` is paired with [Firelink `1.5.3`](https://github.com/nimbold/Firelink/releases/tag/v1.5.3).
 
 Use the [latest Companion release](https://github.com/nimbold/Firelink-Extension/releases/latest) with the [latest Firelink release](https://github.com/nimbold/Firelink/releases/latest).
 
-Remote Torrent and magnet handoff uses protocol version 5. Browser-local Torrent attachments use the binary handoff contract and require a compatible Firelink build.
+Store updates follow their own review schedule. Check the installed version in your browser’s extension manager.
 
 ## Installation
 
@@ -35,6 +35,7 @@ Remote Torrent and magnet handoff uses protocol version 5. Browser-local Torrent
 </p>
 
 - **Microsoft Edge:** Install Firelink Companion from [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/firelink-companion/kflenjkpdoamjkalhfcllhflgahledbc).
+- **Firefox 140+:** Install from [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/firelink-companion/).
 - **Other Chromium browsers:** Download `firelink-chromium.zip` from [the latest release](https://github.com/nimbold/Firelink-Extension/releases/latest).
   Follow the [manual installation guide](#manual-chromium-installation).
 
@@ -48,38 +49,17 @@ After installation:
 
 ## Features
 
-- Automatic capture for ordinary browser downloads.
-- Magnet links through the existing link and selection context menus.
-- Automatic `.torrent` handoff to Firelink's Add window, including authenticated browser sessions, opaque download URLs, and browser-local attachments.
-- Paused Torrent captures that wait for Firelink confirmation before the browser download continues.
-- Batch selected links from page context menus.
-- Optional Firelink folders named from page titles.
-- Explicit **Fetch media** actions from the popup and context menu. On normal
-  pages, the popup and page-based context-menu actions briefly observe the
-  active tab for one HLS, DASH, or Smooth Streaming manifest; a clicked-link
-  context-menu action sends that selected link directly as the media source.
-- Localized popup UI in Firelink's six supported languages, including RTL layout for Hebrew and Persian.
-- Localized browser context menus that follow the selected language.
-- System, light, dark, Dracula, and Nord popup themes.
-- Firefox and Chromium Manifest V3 support.
-- Signed local requests with HMAC-SHA256.
-- Desktop identity checks before trusting localhost responses.
-- Safe fallback when Firelink is closed or rejects a handoff.
-- Recovery for interrupted or ambiguous captures without silent duplicates.
-- Recovery for interrupted and paused Firefox captures across service-worker restarts.
-- Safer popup state and automatic-capture handling when settings change during a handoff.
-- Dynamic local port discovery across `127.0.0.1:6412-6422`.
+- ⬇️ **Download capture** sends new browser downloads to Firelink for review. The browser keeps the download until Firelink confirms receipt.
+- 🧲 **BitTorrent handoff** supports magnet links, remote `.torrent` files, and browser-local Torrent attachments. Pending Torrent captures stay paused while Firelink confirms receipt.
+- 🔗 **Batch links** from a page selection and optionally group them in a folder named after the page.
+- 🎬 **Fetch media** from the popup or context menu. Open a media page for review or send a direct HLS, DASH, or Smooth Streaming link.
+- 🔒 **Local pairing** signs requests and verifies the desktop app before handing off a download.
+- 🎨 **Popup themes** include System, Light, Dark, Dracula, and Nord. The popup and context menus follow the selected language, with RTL support for Hebrew and Persian.
+- 🧩 **Manifest V3** supports Firefox and Chromium browsers.
 
-Media fetching stays in the popup and context menu rather than injecting an in-page player button:
+**Fetch media** sends the page right away. On browsers that provide document identity, Companion can watch that tab for up to eight seconds and send one matching stream to the same Add window. Direct links go straight to Firelink.
 
-- **Page actions** (popup button or page context menu) send the active tab URL to Firelink immediately, then briefly observe the tab (up to eight seconds) for an `.m3u8`, `.mpd`, `.ism`, or `.ism/manifest` stream. If one is found, a signed update is sent for the same handoff.
-- **Direct link and media element actions** send the selected link or HTTP(S) `srcUrl` directly with the active page as referer; `blob:` sources fall back to page discovery.
-- **No page reload or continuous tracking:** Discovery never reloads the page, fetches manifest bodies or keys, or monitors requests outside that brief window. Direct manifest tabs are handed off immediately.
-
-On browsers that do not expose a request/document identity to extensions,
-manifest discovery is deliberately disabled for page-based Fetch actions and
-they use the canonical page URL. Clicked-link actions and direct manifest URLs
-still go through Firelink's Add window.
+For an embedded player, the context menu uses the frame as the source when a direct media URL is unavailable. On browsers without document identity, Firelink receives the page or frame URL. You can use **Fetch media** again after the initial handoff.
 
 ## Handoff and privacy
 
@@ -108,9 +88,7 @@ the discovery update and stops observing the tab. If delivery of the first
 request is ambiguous, Companion does not retry, avoiding a duplicate handoff.
 Ordinary captures keep their existing protocol compatibility.
 
-Newer Companion and Firelink builds additionally bind signed handoffs to the
-current desktop-server session. Older paired desktop builds continue through
-the established HMAC compatibility path until both sides are upgraded.
+Companion 2.2.6 and Firelink 1.5.3 bind signed requests to the current desktop session. Older paired desktop builds use the existing HMAC compatibility path.
 
 ### Browser permissions
 
