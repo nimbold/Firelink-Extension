@@ -129,13 +129,16 @@ test("prop: signedFetch request timestamps are strictly monotonic even when Date
   let fakeNow = 1710000000000;
   Date.now = () => fakeNow;
   const timestamps = [];
+  const desktopPort = 6412;
 
   global.fetch = async (url, options = {}) => {
     const ts = options.headers["X-Firelink-Timestamp"];
     const nonce = options.headers["X-Firelink-Client-Nonce"];
-    if (url.endsWith("/ping") || url.endsWith("/download")) {
+    const port = Number(new URL(url).port);
+    // Discovery signs probes in parallel. Observe arrival order at the one port
+    // hosting Firelink, where the probe completes before its download request.
+    if (port === desktopPort && (url.endsWith("/ping") || url.endsWith("/download"))) {
       timestamps.push(BigInt(ts));
-      const port = Number(new URL(url).port);
       const proof = crypto
         .createHmac("sha256", "secret")
         .update(`firelink-server-proof\n${ts}\n${nonce}\n${port}`)
@@ -163,6 +166,7 @@ test("prop: signedFetch request timestamps are strictly monotonic even when Date
         payload: { urls: [`https://example.com/${i}.bin`] }
       });
     }
+    assert.equal(timestamps.length, 120);
     for (let i = 1; i < timestamps.length; i++) {
       assert.ok(
         timestamps[i] > timestamps[i - 1],
