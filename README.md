@@ -20,7 +20,7 @@ Captured links open Firelink's Add window first. You can review them before star
 
 ## Status
 
-Firelink Companion `2.2.6` is paired with [Firelink `1.5.3`](https://github.com/nimbold/Firelink/releases/tag/v1.5.3).
+Firelink Companion `2.2.7` is paired with [Firelink `1.6.0`](https://github.com/nimbold/Firelink/releases/tag/v1.6.0).
 
 Use the [latest Companion release](https://github.com/nimbold/Firelink-Extension/releases/latest) with the [latest Firelink release](https://github.com/nimbold/Firelink/releases/latest).
 
@@ -88,7 +88,7 @@ the discovery update and stops observing the tab. If delivery of the first
 request is ambiguous, Companion does not retry, avoiding a duplicate handoff.
 Ordinary captures keep their existing protocol compatibility.
 
-Companion 2.2.6 and Firelink 1.5.3 bind signed requests to the current desktop session. Older paired desktop builds use the existing HMAC compatibility path.
+Companion 2.2.7 and Firelink 1.6.0 bind signed requests to the current desktop session. Older paired desktop builds use the existing HMAC compatibility path.
 
 ### Browser permissions
 

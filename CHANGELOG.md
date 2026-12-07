@@ -2,6 +2,24 @@
 
 All notable changes to Firelink Companion will be documented in this file.
 
+## [2.2.7] - 2026-12-07
+
+This patch release improves media discovery, context-menu downloads, and browser-local Torrent handoffs.
+
+### Improvements
+
+- Forward browser cookies when downloading normal links from the context menu while keeping magnet-only handoffs clean of extra headers and referers.
+- Improve media discovery across Firefox 140–152, embedded child frames, and cold-start launches while Firelink is still starting up.
+- Support browser-local `blob:` and `data:` `.torrent` links directly from the browser context menu.
+
+### Fixes
+
+- Fix context-menu registration and pass active tab and window context reliably when triggering **Fetch media** from the popup.
+
+### Compatibility
+
+- Pair Companion 2.2.7 with [Firelink 1.6.0](https://github.com/nimbold/Firelink/releases/tag/v1.6.0) from the [Firelink repository](https://github.com/nimbold/Firelink).
+
 ## [2.2.6] - 2026-12-05
 
 This patch makes browser capture, embedded media, and handoffs more reliable.
