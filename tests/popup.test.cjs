@@ -201,7 +201,7 @@ test("popup toolbar Fetch media requests an active-tab handoff and prevents ambi
   assert.equal(fetchButton.disabled, true);
   assert.equal(mediaStatus.textContent, popupI18n.catalogs.en.discovering);
   assert.deepEqual(JSON.parse(JSON.stringify(fixture.messages)), [
-    { action: "fetchMediaForActiveTab" }
+    { action: "fetchMediaForActiveTab", tabId: 42 }
   ]);
 
   fixture.messageCallbacks[0]({ ok: true, ambiguous: false });
@@ -209,7 +209,7 @@ test("popup toolbar Fetch media requests an active-tab handoff and prevents ambi
 
   assert.equal(mediaStatus.textContent, popupI18n.catalogs.en.opened);
   assert.equal(fetchButton.disabled, true);
-  const successTimer = fixture.timers.find(timer => timer.active && timer.delay === 1600);
+  const successTimer = fixture.timers.find(timer => timer.active && timer.delay === 8000);
   assert.ok(successTimer, "successful handoff should schedule the status reset");
   successTimer.callback();
   assert.equal(fetchButton.disabled, false);
@@ -217,8 +217,8 @@ test("popup toolbar Fetch media requests an active-tab handoff and prevents ambi
 
   fetchButton.listeners.click();
   assert.deepEqual(JSON.parse(JSON.stringify(fixture.messages)), [
-    { action: "fetchMediaForActiveTab" },
-    { action: "fetchMediaForActiveTab" }
+    { action: "fetchMediaForActiveTab", tabId: 42 },
+    { action: "fetchMediaForActiveTab", tabId: 42 }
   ]);
   fixture.messageCallbacks[1]({ ok: false, ambiguous: true });
   await new Promise(resolve => setImmediate(resolve));

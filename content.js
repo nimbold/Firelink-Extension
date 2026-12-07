@@ -785,6 +785,60 @@
   if (!globalThis.firelinkMediaSnapshotHandlerV1Installed) {
     globalThis.firelinkMediaSnapshotHandlerV1Installed = true;
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+      if (request?.action === "extractBrowserLocalTorrentV1" && typeof request?.url === "string") {
+        let parsed;
+        try {
+          parsed = new URL(request.url, document.baseURI);
+        } catch (error) {
+          sendResponse({ ok: false });
+          return false;
+        }
+        if (!browserLocalTorrentSchemes.has(parsed.protocol)) {
+          sendResponse({ ok: false });
+          return false;
+        }
+        let matchedAnchor = null;
+        for (const anchor of document.querySelectorAll("a[href]")) {
+          const descriptor = browserLocalTorrentDescriptor(anchor);
+          if (descriptor && descriptor.url === parsed.href) {
+            matchedAnchor = anchor;
+            break;
+          }
+        }
+        const fallbackFilename = matchedAnchor
+          ? torrentFilenameFromAnchor(matchedAnchor)
+          : "";
+        const dataMime = parsed.protocol === "data:"
+          ? parsed.pathname.split(",", 1)[0].split(";", 1)[0]
+          : "";
+        if (!matchedAnchor && !isTorrentMime(dataMime)) {
+          sendResponse({ ok: false });
+          return false;
+        }
+        void readBrowserLocalTorrent(parsed.href)
+          .then(torrentBytesBase64 => {
+            try {
+              const raw = atob(torrentBytesBase64);
+              if (!raw.startsWith("d") || !raw.endsWith("e") || !raw.includes("4:info")) {
+                sendResponse({ ok: false });
+                return;
+              }
+            } catch {
+              sendResponse({ ok: false });
+              return;
+            }
+            sendResponse({
+              ok: true,
+              torrentBytesBase64,
+              filename: fallbackFilename || "download.torrent",
+              sourceURL: pageSourceURL()
+            });
+          })
+          .catch(() => {
+            sendResponse({ ok: false });
+          });
+        return true;
+      }
       if (request?.action !== mediaSnapshotMessageAction) {
         return false;
       }

@@ -437,7 +437,11 @@ document.addEventListener('DOMContentLoaded', () => {
     fetchMediaBtn.disabled = true;
     state.media = 'discovering';
     renderMediaStatus();
-    void callBrowserApi(chrome.runtime, 'sendMessage', [{ action: 'fetchMediaForActiveTab' }]).then((result) => {
+    void callBrowserApi(chrome.runtime, 'sendMessage', [{
+      action: 'fetchMediaForActiveTab',
+      tabId: state.activeTab.id,
+      windowId: state.activeTab.windowId
+    }]).then((result) => {
       const response = result.ok ? result.value : null;
       if (!response?.ok) {
         // A missing/error reply from the background does not prove that the
@@ -452,7 +456,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
       state.media = 'opened';
       renderMediaStatus();
-      setTimeout(() => setMediaStatusForTab(state.activeTab), 1600);
+      setTimeout(() => setMediaStatusForTab(state.activeTab), 8000);
     });
   });
 

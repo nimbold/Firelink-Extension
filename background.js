@@ -287,16 +287,35 @@ async function registerContextMenusNow() {
   const pendingCreates = [];
   for (const item of items) {
     try {
-      const result = chrome.contextMenus.create(item, () => {
-        if (chrome.runtime?.lastError) {
-          console.error("Firelink context menu registration failed:", chrome.runtime.lastError);
+      const createPromise = new Promise(resolve => {
+        try {
+          let settled = false;
+          const finish = () => {
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          };
+          const result = chrome.contextMenus.create(item, () => {
+            if (chrome.runtime?.lastError) {
+              console.error("Firelink context menu registration failed:", chrome.runtime.lastError);
+            }
+            finish();
+          });
+          if (result && typeof result.then === "function") {
+            result.then(finish, error => {
+              console.error("Firelink context menu registration failed:", error);
+              finish();
+            });
+          } else if (chrome.contextMenus.create.length < 2) {
+            finish();
+          }
+        } catch (error) {
+          console.error("Firelink context menu registration failed:", error);
+          resolve();
         }
       });
-      if (result && typeof result.catch === "function") {
-        pendingCreates.push(result.catch(error => {
-          console.error("Firelink context menu registration failed:", error);
-        }));
-      }
+      pendingCreates.push(createPromise);
     } catch (error) {
       console.error("Firelink context menu registration failed:", error);
     }
@@ -675,6 +694,43 @@ function settleMediaDocumentIdentityRequest(nonce, documentId) {
   return true;
 }
 
+function bindMediaDiscoveryTabFallback(session, frameId, windowId) {
+  if (!session || session.closed || frameId !== 0) {
+    return false;
+  }
+  if (session.windowId !== null && windowId !== null && session.windowId !== windowId) {
+    return false;
+  }
+  session.documentIdSupported = false;
+  session.contentDocumentBound = true;
+  const pendingSnapshotURLs = session.pendingSnapshotURLs.splice(0);
+  for (const url of pendingSnapshotURLs) {
+    mergeMediaDiscoveryCandidate(session, createMediaDiscoveryCandidate(url, {
+      frameId: 0,
+      fallbackReferer: session.fallbackReferer,
+      observedAt: session.startedAt
+    }));
+  }
+  const pendingUnbound = session.pendingUnboundRequests.splice(0);
+  for (const item of pendingUnbound) {
+    if (item.frameId === 0 && item.sourceDocURL && session.fallbackURL && item.sourceDocURL !== session.fallbackURL) {
+      cancelMediaDiscoverySession(session);
+      return false;
+    }
+    const candidate = createMediaDiscoveryCandidate(item.url, {
+      frameId: item.frameId,
+      headers: item.headers,
+      referer: item.referer,
+      fallbackReferer: session.fallbackReferer,
+      observedAt: item.observedAt
+    });
+    if (candidate && candidate.url !== session.fallbackURL) {
+      mergeMediaDiscoveryCandidate(session, candidate);
+    }
+  }
+  return true;
+}
+
 function handleMediaDocumentIdentityPort(port) {
   if (port?.name !== MEDIA_DOCUMENT_IDENTITY_PORT) {
     return;
@@ -694,8 +750,10 @@ function handleMediaDocumentIdentityPort(port) {
     const session = tabId === null ? null : activeMediaDiscoverySessions.get(tabId);
     if (session?.identityNonce === nonce) {
       if (!documentId && frameId === 0) {
-        finishMediaDiscoverySession(session);
+        bindMediaDiscoveryTabFallback(session, frameId, windowId);
       } else {
+        session.documentIdSupported = true;
+        session.pendingUnboundRequests.length = 0;
         bindMediaDiscoveryDocument(session, documentId, frameId, windowId);
       }
     }
@@ -809,7 +867,7 @@ async function sendMediaDiscoveryUpdate(session, candidate) {
     || !session.initialAccepted
     || session.twoPhaseMediaSupported === false
     || !session.contentDocumentBound
-    || !mediaDiscoveryDocumentId(session.documentId)
+    || (session.documentIdSupported !== false && !mediaDiscoveryDocumentId(session.documentId))
     || !candidate
     || candidate.url === session.fallbackURL
     || !normalizeMediaHandoffId(session.handoffId)) {
@@ -819,7 +877,8 @@ async function sendMediaDiscoveryUpdate(session, candidate) {
   session.updateStarted = true;
   let handoffTab;
   try {
-    handoffTab = await revalidateMediaFetchTab(session.tab, session.documentId);
+    const expectedDocId = session.documentIdSupported === false ? null : session.documentId;
+    handoffTab = await revalidateMediaFetchTab(session.tab, expectedDocId);
   } catch (error) {
     handoffTab = null;
   }
@@ -973,31 +1032,56 @@ function observeMediaRequest(details) {
   const frameId = mediaDiscoveryFrameId(details?.frameId);
   const documentId = mediaDiscoveryDocumentId(details?.documentId);
   if (!documentId) {
-    // Without a document identity, a request from a same-URL replacement
-    // document cannot be distinguished from the initiating page.
-    return;
-  }
-  if (frameId === 0) {
-    if (session.documentId && session.documentId !== documentId) {
+    if (session.documentIdSupported === true) {
+      // Browser supports documentId; ignore unbound background/SW requests.
+      return;
+    }
+    const sourceDocURL = normalizePageMediaURL(details?.documentUrl || details?.originUrl);
+    if (session.documentIdSupported === null) {
+      if (session.pendingUnboundRequests.length < MEDIA_DISCOVERY_MAX_CANDIDATES) {
+        const mediaURL = normalizeMediaManifestURL(details?.url);
+        if (mediaURL && mediaURL !== session.fallbackURL) {
+          session.pendingUnboundRequests.push({
+            frameId,
+            sourceDocURL,
+            url: details.url,
+            headers: details.requestHeaders,
+            referer: rawMediaHeaderValue(details.requestHeaders, "referer"),
+            observedAt: Date.now()
+          });
+        }
+      }
+      return;
+    }
+    if (frameId === 0 && sourceDocURL && session.fallbackURL && sourceDocURL !== session.fallbackURL) {
       cancelMediaDiscoverySession(session);
       return;
     }
-    session.documentId ||= documentId;
-    session.contentDocumentBound = true;
-    session.documentIds.add(documentId);
   } else {
-    if (frameId === null || !session.documentId || !session.documentIds.has(session.documentId)) {
-      return;
-    }
-    const parentDocumentId = mediaDiscoveryDocumentId(details?.parentDocumentId);
-    if (!parentDocumentId || !session.documentIds.has(parentDocumentId)) {
-      return;
-    }
-    if (!session.documentIds.has(documentId)) {
-      if (session.documentIds.size >= MEDIA_DISCOVERY_MAX_DOCUMENTS) {
+    session.documentIdSupported = true;
+    session.pendingUnboundRequests.length = 0;
+    if (frameId === 0) {
+      if (session.documentId && session.documentId !== documentId) {
+        cancelMediaDiscoverySession(session);
         return;
       }
+      session.documentId ||= documentId;
+      session.contentDocumentBound = true;
       session.documentIds.add(documentId);
+    } else {
+      if (frameId === null || !session.documentId || !session.documentIds.has(session.documentId)) {
+        return;
+      }
+      const parentDocumentId = mediaDiscoveryDocumentId(details?.parentDocumentId);
+      if (!parentDocumentId || !session.documentIds.has(parentDocumentId)) {
+        return;
+      }
+      if (!session.documentIds.has(documentId)) {
+        if (session.documentIds.size >= MEDIA_DISCOVERY_MAX_DOCUMENTS) {
+          return;
+        }
+        session.documentIds.add(documentId);
+      }
     }
   }
 
@@ -1043,12 +1127,51 @@ async function requestMediaSnapshot(tabId, nonce) {
     return { urls: [] };
   }
 
-  const result = await callExtensionApi(chrome.tabs, "sendMessage", [
+  const collectedURLs = [];
+  const topResult = await callExtensionApi(chrome.tabs, "sendMessage", [
     tabId,
     { action: MEDIA_SNAPSHOT_MESSAGE_ACTION, nonce },
     { frameId: 0 }
   ]);
-  return result.ok ? normalizeMediaSnapshot(result.value) : { urls: [] };
+  if (topResult.ok) {
+    collectedURLs.push(...normalizeMediaSnapshot(topResult.value).urls);
+  }
+
+  if (typeof chrome.scripting?.executeScript === "function") {
+    try {
+      const injected = await callExtensionApi(chrome.scripting, "executeScript", [{
+        target: { tabId, allFrames: true },
+        func: () => {
+          const urls = [];
+          for (const el of document.querySelectorAll("video, audio, source")) {
+            const src = el.currentSrc || el.getAttribute("src") || "";
+            if (src && (src.includes(".m3u8") || src.includes(".mpd"))) {
+              urls.push(src);
+            }
+          }
+          if (typeof performance?.getEntriesByType === "function") {
+            for (const entry of performance.getEntriesByType("resource")) {
+              if (entry?.name && (entry.name.includes(".m3u8") || entry.name.includes(".mpd"))) {
+                urls.push(entry.name);
+              }
+            }
+          }
+          return urls;
+        }
+      }]);
+      if (injected.ok && Array.isArray(injected.value)) {
+        for (const frameResult of injected.value) {
+          if (Array.isArray(frameResult?.result)) {
+            collectedURLs.push(...normalizeMediaSnapshot(frameResult.result).urls);
+          }
+        }
+      }
+    } catch {
+      // Restricted frames or missing scripting permission fall back to top-frame snapshot.
+    }
+  }
+
+  return normalizeMediaSnapshot(collectedURLs);
 }
 
 function requestMediaDocumentIdentity(tabId, windowId = null) {
@@ -1150,11 +1273,14 @@ function startMediaDiscoverySession(options = {}) {
     fallbackReferer: canonicalURL || fallbackURL,
     startedAt,
     expiresAt: startedAt + MEDIA_DISCOVERY_SESSION_MS,
+    startupWaitExtended: false,
     identityNonce: nextMediaDiscoveryNonce(),
     documentId: null,
+    documentIdSupported: null,
     contentDocumentBound: false,
     documentIds: new Set(),
     pendingSnapshotURLs: [],
+    pendingUnboundRequests: [],
     candidates: new Map(),
     closed: false,
     invalidated: false,
@@ -2597,6 +2723,8 @@ async function sendToFirelink(urls, referer = "", options = {}) {
   if (hasTorrentBytes && (options.media === true || !isTorrent)) {
     return false;
   }
+  const isMagnetOnly = normalizedURLs.every(url => isMagnetURL(url));
+  const effectiveReferer = isMagnetOnly ? undefined : referer;
   const mediaHeaders = options.media === true
     ? mediaHeadersPayload(options.mediaHeaders)
     : undefined;
@@ -2606,15 +2734,17 @@ async function sendToFirelink(urls, referer = "", options = {}) {
       phase: mediaPhase,
       media_protocol_version: MEDIA_FETCH_PROTOCOL_VERSION,
       urls: normalizedURLs,
-      referer,
+      referer: effectiveReferer,
       headers: mediaHeaders
     }
     : {
       urls: normalizedURLs,
-      referer,
+      referer: effectiveReferer,
       silent: captureMode === "automatic",
       filename: options.filename,
-      headers: options.media === true
+      headers: isMagnetOnly
+        ? undefined
+        : options.media === true
         ? mediaHeaders
         : options.includeUserAgent === false
         || typeof navigator === "undefined"
@@ -2749,6 +2879,9 @@ async function sendToFirelink(urls, referer = "", options = {}) {
     }
 
     if (error?.serverReached && error?.status === 503) {
+      if (typeof options.onStartupWait === "function") {
+        options.onStartupWait();
+      }
       try {
         return await deliverAfterStartup(
           {
@@ -2804,6 +2937,9 @@ async function sendToFirelink(urls, referer = "", options = {}) {
           );
         }
         return false;
+      }
+      if (typeof options.onStartupWait === "function") {
+        options.onStartupWait();
       }
       return enqueueLaunchDelivery(
         cachedSettings.extensionToken,
@@ -3513,6 +3649,9 @@ function connectMediaDiscoveryKeepAlive(tabId) {
       frameId: 0,
       name: MEDIA_DISCOVERY_KEEPALIVE_PORT
     });
+    port?.onDisconnect?.addListener(() => {
+      void chrome.runtime?.lastError;
+    });
     port?.onMessage?.addListener(() => {});
     return port;
   } catch (error) {
@@ -3705,6 +3844,20 @@ async function performMediaFetchForTab(tab, options = {}) {
         }
       },
       notifyOnFailure: options.notifyOnFailure !== false,
+      onStartupWait: () => {
+        if (discoverySession && !discoverySession.closed) {
+          discoverySession.startupWaitExtended = true;
+          const extendedMs = LAUNCH_TIMEOUT_MS + MEDIA_DISCOVERY_SESSION_MS;
+          discoverySession.expiresAt = Date.now() + extendedMs;
+          if (discoverySession.timer !== null) {
+            clearTimeout(discoverySession.timer);
+          }
+          discoverySession.timer = setTimeout(
+            () => finishMediaDiscoverySession(discoverySession),
+            extendedMs
+          );
+        }
+      },
       onRequestMayHaveBeenSent: () => {
         requestMayHaveBeenSent = true;
       }
@@ -3727,6 +3880,20 @@ async function performMediaFetchForTab(tab, options = {}) {
   }
 
   if (discoverySession) {
+    if (accepted && !discoverySession.closed && discoverySession.startupWaitExtended) {
+      // Reset the 8-second discovery window after Phase 1 is accepted so a
+      // cold-start desktop launch (up to 15s) does not consume the discovery
+      // budget before Firelink is even running.
+      discoverySession.startupWaitExtended = false;
+      discoverySession.expiresAt = Date.now() + MEDIA_DISCOVERY_SESSION_MS;
+      if (discoverySession.timer !== null) {
+        clearTimeout(discoverySession.timer);
+      }
+      discoverySession.timer = setTimeout(
+        () => finishMediaDiscoverySession(discoverySession),
+        MEDIA_DISCOVERY_SESSION_MS
+      );
+    }
     settleMediaDiscoveryInitialHandoff(
       discoverySession,
       accepted,
@@ -3950,6 +4117,7 @@ function sendSelectionTextLinks(info, tab, selectionText = info?.selectionText) 
     tabId: tab?.id,
     cookieStoreId: tab?.cookieStoreId,
     incognito: tab?.incognito === true,
+    forwardCookies: true,
     batch: true,
     batchName: tab?.title
   });
@@ -3980,6 +4148,7 @@ function handleSelectedLinkResponse(response, info, tab, frameId, reason) {
       tabId: tab?.id,
       cookieStoreId: tab?.cookieStoreId,
       incognito: tab?.incognito === true,
+      forwardCookies: true,
       batch: true,
       batchName: tab?.title
     });
@@ -4067,13 +4236,18 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     return false;
   }
 
-  void callExtensionApi(chrome.tabs, "query", [{ active: true, currentWindow: true }])
+  const requestedTabId = mediaDiscoveryTabId(request?.tabId);
+  const tabLookup = requestedTabId !== null && typeof chrome.tabs?.get === "function"
+    ? callExtensionApi(chrome.tabs, "get", [requestedTabId])
+    : callExtensionApi(chrome.tabs, "query", [{ active: true, currentWindow: true }]);
+
+  void tabLookup
     .then(result => {
       if (!result.ok) {
         sendResponse({ ok: false });
         return;
       }
-      const tab = Array.isArray(result.value) ? result.value[0] || null : null;
+      const tab = Array.isArray(result.value) ? result.value[0] || null : result.value || null;
       return fetchMediaForTab(tab, { notifyOnSuccess: false })
         .then(result => sendResponse({
           ok: result.accepted,
@@ -4091,6 +4265,40 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   }
   if (info.menuItemId === "download-with-firelink") {
     if (info.linkUrl) {
+      if (isBrowserLocalTorrentURL(info.linkUrl)) {
+        const frameId = contextMenuFrameId(info);
+        if (Number.isSafeInteger(tab?.id) && tab.id >= 0 && chrome.tabs?.sendMessage) {
+          void callExtensionApi(chrome.tabs, "sendMessage", [
+            tab.id,
+            { action: "extractBrowserLocalTorrentV1", url: info.linkUrl },
+            { frameId }
+          ]).then(result => {
+            const payload = result.ok ? result.value : null;
+            const sourceURL = normalizePageMediaURL(payload?.sourceURL)
+              || normalizePageMediaURL(contextMenuReferer(info, tab));
+            if (payload?.ok && sourceURL && isValidTorrentBytesPayload(payload.torrentBytesBase64)) {
+              sendContextMenuHandoff([sourceURL], sourceURL, {
+                tabId: tab?.id,
+                cookieStoreId: tab?.cookieStoreId,
+                incognito: tab?.incognito === true,
+                torrent: true,
+                torrentBytesBase64: payload.torrentBytesBase64,
+                filename: typeof payload.filename === "string" ? payload.filename : "download.torrent"
+              });
+              return;
+            }
+            notify(
+              backgroundText("notifications", "noLinksTitle", "No downloadable links found"),
+              backgroundText(
+                "notifications",
+                "unsupportedLinkMessage",
+                "This link uses an unsupported scheme and cannot be downloaded."
+              )
+            );
+          });
+        }
+        return;
+      }
       const normalizedLink = normalizeURL(info.linkUrl);
       if (!normalizedLink) {
         notify(
@@ -4106,7 +4314,8 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
       sendContextMenuHandoff([normalizedLink], contextMenuReferer(info, tab), {
         tabId: tab?.id,
         cookieStoreId: tab?.cookieStoreId,
-        incognito: tab?.incognito === true
+        incognito: tab?.incognito === true,
+        forwardCookies: true
       });
     }
     return;
@@ -4125,10 +4334,10 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
       // element is nested in a link. In video/audio contexts the selected
       // element's source is the user's media intent; a blob source still
       // falls back to frame/page discovery. Only treat an HTTP(S) target as a
-      // direct source; non-HTTP(S) links (e.g. javascript:, magnet:) must
-      // fall back to canonical page discovery.
+      // direct source; non-HTTP(S) links (e.g. javascript:, magnet:) and
+      // iframe fallback URLs for blob: <video> elements must run discovery.
       srcUrl: selectedSource,
-      preferSrcUrl: Boolean(directMediaSource || frameFallbackSource),
+      preferSrcUrl: Boolean(directMediaSource),
       notifyOnSuccess: true
     }).catch(error => reportContextMenuHandoffFailure("media context-menu", error));
     return;

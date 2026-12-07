@@ -69,7 +69,11 @@ function createBackgroundContext(signedFetch, options = {}) {
     }
     const documentId = options.mediaDocumentIdByTab?.[tabId]
       || response?.documentId;
-    if (typeof documentId !== "string" || documentId.length === 0) {
+    const hasConfiguredSnapshot = Boolean(
+      options.mediaSnapshotByTab
+      && Object.prototype.hasOwnProperty.call(options.mediaSnapshotByTab, tabId)
+    );
+    if (!hasConfiguredSnapshot && (typeof documentId !== "string" || documentId.length === 0)) {
       return;
     }
     const currentTab = options.tabsById?.[tabId]
@@ -3101,7 +3105,9 @@ test("link context menu sends the clicked link with page referer", async () => {
     headers: "User-Agent: Firefox Test",
     media: false
   });
-  assert.deepEqual(JSON.parse(JSON.stringify(fixture.cookieQueries)), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(fixture.cookieQueries)), [
+    { url: "https://cdn.example/file.zip", storeId: "firefox-container-2" }
+  ]);
 });
 
 test("selected-link context menu prefers extracted anchor links", async () => {
@@ -4918,7 +4924,107 @@ test("media discovery uses the page fallback when document identity is unavailab
   const result = await handoff;
 
   assert.equal(result.accepted, true);
-  assert.equal(payload.urls[0], "https://example.com/watch");
+  assert.equal(payload.urls[0], "https://cdn.example/unbound-request.m3u8");
+});
+
+test("media discovery rejects unbound requests once document identity is supported", async () => {
+  const clock = createFakeDiscoveryClock();
+  let payload = null;
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payload = request.payload;
+    return { ok: true };
+  }, {
+    Date: clock.Date,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout
+  });
+
+  const handoff = vm.runInContext(
+    'fetchMediaForTab({ id: 22, url: "https://example.com/watch" }, { notifyOnFailure: false })',
+    fixture.context
+  );
+  emitMediaRequest(fixture, {
+    tabId: 22,
+    frameId: 0,
+    documentId: "doc-22",
+    url: "https://cdn.example/bound-request.m3u8",
+    requestHeaders: []
+  });
+  emitMediaRequest(fixture, {
+    tabId: 22,
+    frameId: 0,
+    url: "https://cdn.example/unbound-request.m3u8",
+    requestHeaders: []
+  });
+
+  assert.equal(
+    vm.runInContext('activeMediaDiscoverySessions.get(22).candidates.has("https://cdn.example/bound-request.m3u8")', fixture.context),
+    true
+  );
+  assert.equal(
+    vm.runInContext('activeMediaDiscoverySessions.get(22).candidates.has("https://cdn.example/unbound-request.m3u8")', fixture.context),
+    false
+  );
+
+  await clock.advance(8000);
+  const result = await handoff;
+
+  assert.equal(result.accepted, true);
+  assert.equal(
+    vm.runInContext('activeMediaDiscoverySessions.size', fixture.context),
+    0
+  );
+});
+
+test("fetch-media context menu on blob video inside iframe still runs media discovery", async () => {
+  const clock = createFakeDiscoveryClock();
+  const payloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  }, {
+    Date: clock.Date,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout
+  });
+
+  fixture.listeners.contextMenu(
+    {
+      menuItemId: "fetch-media-with-firelink",
+      mediaType: "video",
+      srcUrl: "blob:https://player.example/1234",
+      frameId: 3,
+      frameUrl: "https://player.example/embed"
+    },
+    {
+      id: 77,
+      url: "https://example.com/watch",
+      active: true
+    }
+  );
+  await new Promise(resolve => setImmediate(resolve));
+
+  emitMediaRequest(fixture, {
+    tabId: 77,
+    frameId: 3,
+    documentId: "doc-frame-3",
+    parentDocumentId: "doc-top-77",
+    url: "https://cdn.example/stream.m3u8",
+    requestHeaders: []
+  });
+  // Bind top frame documentId
+  emitMediaRequest(fixture, {
+    tabId: 77,
+    frameId: 0,
+    documentId: "doc-top-77",
+    url: "https://cdn.example/init.m3u8",
+    requestHeaders: []
+  });
+
+  await clock.advance(8000);
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.ok(payloads.some(p => p.media_phase === "initial" && p.urls[0] === "https://example.com/watch"));
 });
 
 test("media discovery rejects a same-URL replacement document at handoff", async () => {
@@ -5873,9 +5979,7 @@ test("download-with-firelink context menu sends magnet link to Add window withou
   assert.equal(requiredProtocolVersion, 5);
   assert.deepEqual(JSON.parse(JSON.stringify(payload)), {
     urls: [magnetURL],
-    referer: "https://example.com/torrents",
     silent: false,
-    headers: "User-Agent: Firefox Test",
     media: false,
     torrent: true
   });
