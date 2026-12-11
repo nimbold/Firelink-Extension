@@ -2919,6 +2919,40 @@ test("automatic Google captures carry host-scoped cookies for redirected auth", 
   ]);
 });
 
+test("automatic Drive captures request cookies for the source and known Drive redirect origins", async () => {
+  let payload = null;
+  const driveUrl = "https://drive.google.com/uc?id=download";
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payload = request.payload;
+    return { ok: true };
+  }, {
+    cookiesByUrl: {
+      [driveUrl]: [{ name: "SID", value: "drive-session" }],
+      "https://drive.usercontent.google.com/": [{ name: "DL", value: "download-session" }],
+      "https://mail.google.com/": [{ name: "SID", value: "mail-session" }]
+    }
+  });
+
+  assert.equal(await vm.runInContext(
+    `sendToFirelink([${JSON.stringify(driveUrl)}], "", { captureMode: "automatic" })`,
+    fixture.context
+  ), true);
+  assert.equal(payload.cookies, "SID=drive-session");
+  assert.deepEqual(JSON.parse(JSON.stringify(payload.cookie_scopes)), [
+    { url: driveUrl, cookies: "SID=drive-session" },
+    { url: "https://drive.usercontent.google.com/", cookies: "DL=download-session" }
+  ]);
+  assert.ok(!fixture.cookieQueries.some(({ url }) => /(?:mail|accounts)\.google\.com/.test(url)));
+});
+
+test("Drive captures never expand cookies from non-provider origins", () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  for (const url of ["http://drive.google.com/file", "https://drive.google.com:444/file", "https://drive.google.com.example/file"]) {
+    const scopes = vm.runInContext(`captureCookieScopeUrls(${JSON.stringify(url)})`, fixture.context);
+    assert.deepEqual(Array.from(scopes), [url]);
+  }
+});
+
 test("automatic Google captures keep a single non-source cookie scope", async () => {
   let payload = null;
   const fixture = createBackgroundContext(async (_path, _token, request) => {

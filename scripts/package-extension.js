@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 
 const rootDir = path.resolve(__dirname, "..");
 
@@ -75,6 +76,22 @@ function buildSafariPrototype(outputRoot = path.join(rootDir, "dist")) {
   return destination;
 }
 
+function buildSafariPreview(outputRoot = path.join(rootDir, "dist")) {
+  fs.mkdirSync(outputRoot, { recursive: true });
+  const archive = path.resolve(outputRoot, "firelink-safari-preview.zip");
+  const staging = fs.mkdtempSync(path.join(path.resolve(outputRoot), ".safari-preview-"));
+  const temporaryArchive = path.join(staging, path.basename(archive));
+  try {
+    const safari = buildSafariPrototype(staging);
+    execFileSync("zip", ["-q", "-X", "-r", temporaryArchive, "manifest.json",
+      ...sharedEntries.filter(entry => entry !== "content.js")], { cwd: safari });
+    fs.renameSync(temporaryArchive, archive);
+    return archive;
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 function buildPackages(outputRoot = path.join(rootDir, "dist")) {
   fs.mkdirSync(outputRoot, { recursive: true });
   buildFirefoxPackage(outputRoot);
@@ -83,14 +100,14 @@ function buildPackages(outputRoot = path.join(rootDir, "dist")) {
 }
 
 if (require.main === module) {
-  const outputRoot = process.argv.includes("--safari-prototype")
-    ? buildSafariPrototype()
-    : buildPackages();
+  const outputRoot = process.argv.includes("--safari-preview") ? buildSafariPreview()
+    : process.argv.includes("--safari-prototype") ? buildSafariPrototype() : buildPackages();
   console.log(`Packaged extension builds in ${path.relative(rootDir, outputRoot)}`);
 }
 
 module.exports = {
   buildPackages,
+  buildSafariPreview,
   buildSafariPrototype,
   chromiumManifest
 };

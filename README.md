@@ -158,7 +158,25 @@ npm run build
 
 The build writes load-unpacked packages to `dist/firefox/` and `dist/chromium/`.
 
-### Safari direct-link prototype
+### Safari temporary preview
+
+Build the preview with `npm run build:safari`. The archive is
+`dist/firelink-safari-preview.zip`.
+
+1. In Safari Settings, enable **Show features for web developers** under
+   **Advanced**.
+2. In **Developer**, choose **Add Temporary Extension…** and select the ZIP.
+   Safari may ask you to authenticate the unsigned extension.
+3. Open the Firelink Companion popup and pair it with a Firelink build that
+   supports Safari handoff. Use the pairing token from Firelink’s settings.
+4. Right-click a public download link and choose **Download with Firelink**.
+   Review the incoming transfer in Firelink’s Add window.
+
+Safari removes the temporary extension when Safari quits or after 24 hours.
+Load the ZIP again to resume using it, and re-pair if Safari clears its
+extension settings. The preview supports manual direct-link handoff.
+
+### Safari Xcode development
 
 Build the prototype from this repository and package it with Xcode:
 

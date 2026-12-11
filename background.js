@@ -2476,6 +2476,15 @@ function captureCookieScopeUrls(rawUrl) {
 
   const urls = [parsed.toString()];
   const hostname = parsed.hostname.toLowerCase();
+  if (parsed.protocol === "https:" && !parsed.port
+    && (hostname === "drive.google.com" || hostname === "drive.usercontent.google.com")) {
+    return [...new Set([
+      ...urls,
+      "https://drive.google.com/",
+      "https://drive.usercontent.google.com/"
+    ])];
+  }
+
   const isGoogleCapture = hostname === "mail.google.com"
     || hostname === "accounts.google.com"
     || hostname === "googleusercontent.com"

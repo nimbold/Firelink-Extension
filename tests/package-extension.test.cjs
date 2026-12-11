@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -6,6 +7,7 @@ const test = require("node:test");
 
 const {
   buildPackages,
+  buildSafariPreview,
   buildSafariPrototype,
   chromiumManifest
 } = require("../scripts/package-extension.js");
@@ -27,6 +29,24 @@ test("rebuilds only the selected browser packages and removes stale Safari files
     assert.deepEqual(manifest.host_permissions, ["http://127.0.0.1/*"]);
     assert.equal(manifest.content_scripts, undefined);
     assert.equal(fs.existsSync(path.join(safari, "content.js")), false);
+  } finally {
+    fs.rmSync(outputRoot, { recursive: true, force: true });
+  }
+});
+
+test("builds an installable Safari ZIP with the manifest at the archive root", {
+  skip: process.platform === "win32",
+}, () => {
+  const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), "firelink-safari-zip-"));
+  try {
+    const zip = buildSafariPreview(outputRoot);
+    const entries = execFileSync("unzip", ["-Z1", zip], { encoding: "utf8" }).trim().split("\n");
+    assert.ok(entries.includes("manifest.json"));
+    assert.ok(entries.includes("background.js"));
+    assert.ok(!entries.includes("content.js"));
+    const manifest = JSON.parse(execFileSync("unzip", ["-p", zip, "manifest.json"], { encoding: "utf8" }));
+    assert.deepEqual(manifest.permissions, ["contextMenus", "storage", "alarms"]);
+    assert.deepEqual(manifest.host_permissions, ["http://127.0.0.1/*"]);
   } finally {
     fs.rmSync(outputRoot, { recursive: true, force: true });
   }
