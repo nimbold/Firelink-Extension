@@ -158,6 +158,30 @@ npm run build
 
 The build writes load-unpacked packages to `dist/firefox/` and `dist/chromium/`.
 
+### Safari direct-link prototype
+
+Build the prototype from this repository and package it with Xcode:
+
+```sh
+node scripts/package-extension.js --safari-prototype
+safari_project_dir=$(mktemp -d)
+xcrun safari-web-extension-packager --macos-only --swift --no-open --no-prompt \
+  --copy-resources --project-location "$safari_project_dir" \
+  --app-name 'Firelink Safari Prototype' \
+  --bundle-identifier com.firelink.companion.safari.Firelink-Safari-Prototype dist/safari
+open "$safari_project_dir/Firelink Safari Prototype/Firelink Safari Prototype.xcodeproj"
+```
+
+Run the containing app from Xcode and enable the extension in Safari. Pair it
+with a Firelink development build that accepts Safari extension origins. On a
+page with a public file link, right-click the link and choose **Download with
+Firelink**. Verify that the Firelink Add window opens for review. Also verify
+the result with site access denied and with the app offline or unpaired.
+
+This build is for testing manual link handoff. Automatic download interception,
+media detection, and distribution or update through Safari require separate
+verification.
+
 Release packages are `firelink-firefox.zip` and `firelink-chromium.zip`. `firelink.zip` remains a Firefox-package compatibility alias.
 
 ## Credits

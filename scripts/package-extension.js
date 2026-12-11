@@ -31,6 +31,7 @@ function writeManifest(destinationRoot, manifest) {
 
 function buildFirefoxPackage(outputRoot) {
   const destination = path.join(outputRoot, "firefox");
+  fs.rmSync(destination, { recursive: true, force: true });
   fs.mkdirSync(destination, { recursive: true });
   for (const entry of sharedEntries) {
     copyEntry(rootDir, destination, entry);
@@ -49,6 +50,7 @@ function chromiumManifest() {
 
 function buildChromiumPackage(outputRoot) {
   const destination = path.join(outputRoot, "chromium");
+  fs.rmSync(destination, { recursive: true, force: true });
   fs.mkdirSync(destination, { recursive: true });
   for (const entry of sharedEntries) {
     copyEntry(rootDir, destination, entry);
@@ -57,8 +59,23 @@ function buildChromiumPackage(outputRoot) {
   writeManifest(destination, chromiumManifest());
 }
 
+function buildSafariPrototype(outputRoot = path.join(rootDir, "dist")) {
+  const destination = path.join(outputRoot, "safari");
+  fs.rmSync(destination, { recursive: true, force: true });
+  fs.mkdirSync(destination, { recursive: true });
+  for (const entry of sharedEntries.filter(entry => entry !== "content.js")) {
+    copyEntry(rootDir, destination, entry);
+  }
+  const manifest = readManifest();
+  delete manifest.browser_specific_settings;
+  delete manifest.content_scripts;
+  manifest.permissions = ["contextMenus", "storage", "alarms"];
+  manifest.host_permissions = ["http://127.0.0.1/*"];
+  writeManifest(destination, manifest);
+  return destination;
+}
+
 function buildPackages(outputRoot = path.join(rootDir, "dist")) {
-  fs.rmSync(outputRoot, { recursive: true, force: true });
   fs.mkdirSync(outputRoot, { recursive: true });
   buildFirefoxPackage(outputRoot);
   buildChromiumPackage(outputRoot);
@@ -66,11 +83,14 @@ function buildPackages(outputRoot = path.join(rootDir, "dist")) {
 }
 
 if (require.main === module) {
-  const outputRoot = buildPackages();
+  const outputRoot = process.argv.includes("--safari-prototype")
+    ? buildSafariPrototype()
+    : buildPackages();
   console.log(`Packaged extension builds in ${path.relative(rootDir, outputRoot)}`);
 }
 
 module.exports = {
   buildPackages,
+  buildSafariPrototype,
   chromiumManifest
 };

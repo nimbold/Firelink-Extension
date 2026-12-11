@@ -227,7 +227,7 @@ let contextMenuRegistration = Promise.resolve();
 
 function buildContextMenuItems() {
   const contextMenu = currentBackgroundCatalog().contextMenu || {};
-  return [
+  const items = [
     {
       id: "download-with-firelink",
       title: contextMenu.downloadLink || "Download with Firelink",
@@ -244,6 +244,8 @@ function buildContextMenuItems() {
       contexts: ["page", "link", "video", "audio"]
     }
   ];
+  const manifest = chrome.runtime.getManifest?.();
+  return manifest && !manifest.content_scripts?.length ? items.slice(0, 1) : items;
 }
 
 function updateContextMenuTitles() {
@@ -4259,7 +4261,7 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   return true;
 });
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
+chrome.contextMenus?.onClicked?.addListener((info, tab) => {
   if (!info || typeof info !== "object") {
     return;
   }
@@ -4493,7 +4495,7 @@ async function reconcilePendingDownloadChange(change, downloadItem, fields, resu
   }
 }
 
-chrome.downloads.onChanged.addListener(change => {
+chrome.downloads?.onChanged?.addListener(change => {
   if (!change || typeof change !== "object"
     || !Number.isSafeInteger(change.id) || change.id < 0) {
     return;
@@ -4564,7 +4566,7 @@ chrome.downloads.onChanged.addListener(change => {
     });
 });
 
-chrome.downloads.onCreated.addListener(async downloadItem => {
+chrome.downloads?.onCreated?.addListener(async downloadItem => {
   if (!downloadItem || typeof downloadItem !== "object"
     || !Number.isSafeInteger(downloadItem.id) || downloadItem.id < 0) {
     return;

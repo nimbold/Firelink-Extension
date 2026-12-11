@@ -237,6 +237,8 @@ h2 {
 
 .settings-panel[hidden],
 .pairing-content[hidden],
+#fetch-media-btn[hidden],
+#capture-downloads-row[hidden],
 #site-setting-row[hidden] {
   display: none;
 }

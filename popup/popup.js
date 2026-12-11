@@ -51,6 +51,13 @@ document.addEventListener('DOMContentLoaded', () => {
   const pairingDesc = document.getElementById('pairing-desc');
   const fetchMediaBtn = document.getElementById('fetch-media-btn');
   const mediaStatus = document.getElementById('media-status');
+  const manifest = chrome.runtime.getManifest?.();
+  const hasPageCapture = !manifest || Boolean(manifest.content_scripts?.length);
+  if (!hasPageCapture) {
+    fetchMediaBtn.hidden = true;
+    document.getElementById('capture-downloads-row').hidden = true;
+    siteSettingRow.hidden = true;
+  }
   const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
   const state = {
     languagePreference: 'system',
@@ -324,6 +331,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   const loadActiveTab = () => {
+    if (!hasPageCapture) return;
     void callBrowserApi(chrome.tabs, 'query', [{ active: true, currentWindow: true }]).then((result) => {
       const tabs = result.ok ? result.value : null;
       if (!Array.isArray(tabs)) {

@@ -6,11 +6,31 @@ const test = require("node:test");
 
 const {
   buildPackages,
+  buildSafariPrototype,
   chromiumManifest
 } = require("../scripts/package-extension.js");
 
 const rootDir = path.resolve(__dirname, "..");
 const localeDirectories = ["en", "zh_CN", "he", "fa", "uk", "ru"];
+
+test("rebuilds only the selected browser packages and removes stale Safari files", () => {
+  const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), "firelink-extension-"));
+  try {
+    const safari = buildSafariPrototype(outputRoot);
+    fs.writeFileSync(path.join(safari, "stale-content.js"), "");
+    buildPackages(outputRoot);
+    assert.ok(fs.existsSync(path.join(safari, "manifest.json")));
+    buildSafariPrototype(outputRoot);
+    assert.ok(fs.existsSync(path.join(outputRoot, "chromium", "manifest.json")));
+    assert.equal(fs.existsSync(path.join(safari, "stale-content.js")), false);
+    const manifest = readJson(path.join(safari, "manifest.json"));
+    assert.deepEqual(manifest.host_permissions, ["http://127.0.0.1/*"]);
+    assert.equal(manifest.content_scripts, undefined);
+    assert.equal(fs.existsSync(path.join(safari, "content.js")), false);
+  } finally {
+    fs.rmSync(outputRoot, { recursive: true, force: true });
+  }
+});
 
 function readJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));

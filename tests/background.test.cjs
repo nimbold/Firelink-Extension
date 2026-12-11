@@ -477,6 +477,10 @@ function createBackgroundContext(signedFetch, options = {}) {
   if (options.omitCookiesApi) {
     delete chrome.cookies;
   }
+  if (options.omitDownloadsApi) {
+    delete chrome.downloads;
+  }
+  if (options.manifest) chrome.runtime.getManifest = () => options.manifest;
   const context = vm.createContext({
     AbortController,
     FirelinkProtocol: { signedFetch },
@@ -519,6 +523,30 @@ test("starts without unsupported Firefox notification button APIs", () => {
   const fixture = createBackgroundContext(async () => ({ ok: true }));
   assert.equal(typeof fixture.listeners.contextMenu, "function");
   assert.equal(typeof fixture.listeners.downloadCreated, "function");
+});
+
+test("the Safari package offers only link handoff and works without the browser downloads API", async () => {
+  const requests = [];
+  const fixture = createBackgroundContext(async (path, _token, request) => {
+    requests.push({ path, payload: request.payload });
+    return { ok: true };
+  }, { omitDownloadsApi: true, omitCookiesApi: true, manifest: {} });
+
+  assert.equal(typeof fixture.listeners.contextMenu, "function");
+  assert.equal(fixture.listeners.downloadCreated, undefined);
+  fixture.listeners.contextMenu({
+    menuItemId: "download-with-firelink",
+    linkUrl: "https://example.com/archive.zip"
+  }, { url: "https://example.com/" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(
+    Array.from(vm.runInContext("buildContextMenuItems().map(item => item.id)", fixture.context)),
+    ["download-with-firelink"]
+  );
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, "/download");
+  assert.equal(requests[0].payload.urls[0], "https://example.com/archive.zip");
+  assert.equal(requests[0].payload.silent, false);
 });
 
 test("supports Promise-based WebExtensions APIs for automatic capture", async () => {
