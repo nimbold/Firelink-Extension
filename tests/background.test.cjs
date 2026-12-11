@@ -51,10 +51,10 @@ function createBackgroundContext(signedFetch, options = {}) {
     }
     return options.sendMessageError || null;
   };
-  const responseForMessage = (tabId, message) => {
+  const responseForMessage = (tabId, message, sendOptions) => {
     if (message?.action === "collectMediaSnapshotV1") {
       if (typeof options.mediaSnapshotResponse === "function") {
-        return options.mediaSnapshotResponse(tabId);
+        return options.mediaSnapshotResponse(tabId, message, sendOptions);
       }
       return options.mediaSnapshotByTab?.[tabId]
         || options.mediaSnapshotResponse
@@ -62,13 +62,13 @@ function createBackgroundContext(signedFetch, options = {}) {
     }
     return selectionResponseForCall();
   };
-  const connectMediaDocumentForMessage = (tabId, message, response) => {
+  const connectMediaDocumentForMessage = (tabId, message, response, sendOptions) => {
     if (message?.action !== "collectMediaSnapshotV1"
       || typeof message.nonce !== "string") {
       return;
     }
-    const documentId = options.mediaDocumentIdByTab?.[tabId]
-      || response?.documentId;
+    const frameId = sendOptions?.frameId ?? 0;
+    const documentId = frameId === 0 ? options.mediaDocumentIdByTab?.[tabId] || response?.documentId : response?.documentId;
     const hasConfiguredSnapshot = Boolean(
       options.mediaSnapshotByTab
       && Object.prototype.hasOwnProperty.call(options.mediaSnapshotByTab, tabId)
@@ -83,7 +83,8 @@ function createBackgroundContext(signedFetch, options = {}) {
       name: "firelink-media-document-v1",
       sender: {
         tab: { id: tabId, windowId: currentTab.windowId },
-        frameId: 0,
+        frameId,
+        url: response?.pageURL,
         documentId
       },
       onMessage: {
@@ -440,8 +441,8 @@ function createBackgroundContext(signedFetch, options = {}) {
         sendMessageCallCount += 1;
         sentMessages.push({ tabId, message, options: sendOptions });
         const sendMessageError = sendMessageErrorForCall();
-        const response = responseForMessage(tabId, message);
-        connectMediaDocumentForMessage(tabId, message, response);
+        const response = responseForMessage(tabId, message, sendOptions);
+        connectMediaDocumentForMessage(tabId, message, response, sendOptions);
         if (options.promiseOnly) {
           return sendMessageError
             ? Promise.reject(new Error(sendMessageError))
@@ -4165,6 +4166,57 @@ test("preserves significant punctuation in browser-provided download URLs", asyn
   ]);
 });
 
+test("context menu recovers a browser-local torrent after the frame listener is missing", async () => {
+  const payloads = [];
+  const sourceURL = "https://example.com/embed";
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  }, {
+    sendMessageErrors: ["content script unavailable", null],
+    selectionResponse: {
+      ok: true,
+      sourceURL,
+      filename: "fixture.torrent",
+      torrentBytesBase64: "ZGF0YQ=="
+    }
+  });
+
+  fixture.listeners.contextMenu({
+    menuItemId: "download-with-firelink",
+    linkUrl: "blob:https://example.com/torrent",
+    frameId: 3,
+    frameUrl: sourceURL
+  }, { id: 42, url: "https://example.com/watch" });
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.deepEqual(JSON.parse(JSON.stringify(fixture.executedScripts)), [
+    { target: { tabId: 42, frameIds: [3] }, files: ["content.js"] }
+  ]);
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].torrent, true);
+  assert.equal(payloads[0].torrent_bytes_base64, "ZGF0YQ==");
+});
+
+test("popup media fetch rejects a tab that navigated after the popup opened", async () => {
+  const fixture = createBackgroundContext(async () => {
+    assert.fail("unexpected desktop handoff");
+  }, {
+    activeTabs: [{ id: 42, windowId: 4, url: "https://example.com/another-video" }]
+  });
+  const response = await new Promise(resolve => {
+    fixture.listeners.message({
+      action: "fetchMediaForActiveTab",
+      tabId: 42,
+      windowId: 4,
+      pageUrl: "https://example.com/original-video"
+    }, {}, resolve);
+  });
+  assert.equal(response.ok, false);
+  assert.equal(response.staleTab, true);
+  assert.equal(fixture.mediaDiscoveryPorts.length, 0);
+});
+
 test("popup media fetch sends the active page without a full cookie header", async () => {
   const clock = createFakeDiscoveryClock();
   let payload = null;
@@ -5047,7 +5099,11 @@ test("fetch-media context menu on blob video inside iframe still runs media disc
   }, {
     Date: clock.Date,
     setTimeout: clock.setTimeout,
-    clearTimeout: clock.clearTimeout
+    clearTimeout: clock.clearTimeout,
+    mediaDocumentIdByTab: { 77: "doc-top-77" },
+    mediaSnapshotResponse: (_tabId, message) => message.includePageURL
+      ? { pageURL: "https://player.example/embed", documentId: "doc-frame-3", documentToken: "a".repeat(32), urls: [] }
+      : { urls: [] }
   });
 
   fixture.listeners.contextMenu(
@@ -5066,27 +5122,98 @@ test("fetch-media context menu on blob video inside iframe still runs media disc
   );
   await new Promise(resolve => setImmediate(resolve));
 
+  // The top frame anchors document identity but can contain its own player.
+  emitMediaRequest(fixture, {
+    tabId: 77,
+    frameId: 0,
+    documentId: "doc-top-77",
+    url: "https://cdn.example/unrelated.m3u8",
+    requestHeaders: []
+  });
   emitMediaRequest(fixture, {
     tabId: 77,
     frameId: 3,
     documentId: "doc-frame-3",
     parentDocumentId: "doc-top-77",
-    url: "https://cdn.example/stream.m3u8",
-    requestHeaders: []
-  });
-  // Bind top frame documentId
-  emitMediaRequest(fixture, {
-    tabId: 77,
-    frameId: 0,
-    documentId: "doc-top-77",
-    url: "https://cdn.example/init.m3u8",
+    url: "https://cdn.example/selected.m3u8",
     requestHeaders: []
   });
 
   await clock.advance(8000);
   await new Promise(resolve => setImmediate(resolve));
 
-  assert.ok(payloads.some(p => p.media_phase === "initial" && p.urls[0] === "https://example.com/watch"));
+  assert.deepEqual(payloads.map(payload => [payload.media_phase || payload.phase, ...payload.urls]), [
+    ["initial", "https://player.example/embed"],
+    ["discovered", "https://cdn.example/selected.m3u8"]
+  ]);
+});
+
+test("an iframe media snapshot is used when playback made its requests before the click", async () => {
+  const clock = createFakeDiscoveryClock();
+  const payloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  }, {
+    Date: clock.Date,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    mediaSnapshotResponse: () => ({
+      pageURL: "https://player.example/embed",
+      documentToken: "a".repeat(32),
+      urls: ["https://cdn.example/already-loaded.m3u8"]
+    }),
+    mediaDocumentIdByTab: { 77: "doc-top-77" }
+  });
+
+  fixture.listeners.contextMenu({
+    menuItemId: "fetch-media-with-firelink",
+    mediaType: "video",
+    srcUrl: "blob:https://player.example/1234",
+    frameId: 3,
+    frameUrl: "https://player.example/embed"
+  }, { id: 77, url: "https://example.com/watch", active: true });
+  await new Promise(resolve => setImmediate(resolve));
+  await clock.advance(8000);
+
+  const frameRequest = fixture.sentMessages.find(message => message.options?.frameId === 3);
+  assert.equal(frameRequest?.message.includePageURL, true);
+  assert.equal(payloads[1]?.phase, "discovered");
+  assert.equal(payloads[1]?.urls[0], "https://cdn.example/already-loaded.m3u8");
+});
+
+test("a same-URL iframe replacement cannot upgrade the original handoff", async () => {
+  const clock = createFakeDiscoveryClock();
+  const payloads = [];
+  let frameDocumentToken = "a".repeat(32);
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  }, {
+    Date: clock.Date,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    mediaSnapshotResponse: () => ({
+      pageURL: "https://player.example/embed",
+      documentToken: frameDocumentToken,
+      urls: ["https://cdn.example/already-loaded.m3u8"]
+    }),
+    mediaDocumentIdByTab: { 77: "doc-top-77" }
+  });
+
+  fixture.listeners.contextMenu({
+    menuItemId: "fetch-media-with-firelink",
+    mediaType: "video",
+    srcUrl: "blob:https://player.example/1234",
+    frameId: 3,
+    frameUrl: "https://player.example/embed"
+  }, { id: 77, url: "https://example.com/watch", active: true });
+  await new Promise(resolve => setImmediate(resolve));
+  frameDocumentToken = "b".repeat(32);
+  await clock.advance(8000);
+
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].media_phase, "initial");
 });
 
 test("media discovery rejects a same-URL replacement document at handoff", async () => {

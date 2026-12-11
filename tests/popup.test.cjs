@@ -201,7 +201,7 @@ test("popup toolbar Fetch media requests an active-tab handoff and prevents ambi
   assert.equal(fetchButton.disabled, true);
   assert.equal(mediaStatus.textContent, popupI18n.catalogs.en.discovering);
   assert.deepEqual(JSON.parse(JSON.stringify(fixture.messages)), [
-    { action: "fetchMediaForActiveTab", tabId: 42 }
+    { action: "fetchMediaForActiveTab", tabId: 42, pageUrl: "https://example.com/watch" }
   ]);
 
   fixture.messageCallbacks[0]({ ok: true, ambiguous: false });
@@ -217,14 +217,31 @@ test("popup toolbar Fetch media requests an active-tab handoff and prevents ambi
 
   fetchButton.listeners.click();
   assert.deepEqual(JSON.parse(JSON.stringify(fixture.messages)), [
-    { action: "fetchMediaForActiveTab", tabId: 42 },
-    { action: "fetchMediaForActiveTab", tabId: 42 }
+    { action: "fetchMediaForActiveTab", tabId: 42, pageUrl: "https://example.com/watch" },
+    { action: "fetchMediaForActiveTab", tabId: 42, pageUrl: "https://example.com/watch" }
   ]);
   fixture.messageCallbacks[1]({ ok: false, ambiguous: true });
   await new Promise(resolve => setImmediate(resolve));
 
   assert.equal(mediaStatus.textContent, popupI18n.catalogs.en.mediaAmbiguous);
   assert.equal(fetchButton.disabled, true);
+});
+
+test("popup refreshes the tab after navigation and waits for a new click", async () => {
+  const activeTabs = [{ id: 42, url: "https://example.com/first" }];
+  const fixture = createPopupFixture({ activeTabs });
+  await fixture.ready;
+  const fetchButton = fixture.elements.get("fetch-media-btn");
+
+  fetchButton.listeners.click();
+  activeTabs[0] = { id: 42, url: "https://example.com/second" };
+  fixture.messageCallbacks[0]({ ok: false, staleTab: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fixture.messages.length, 1);
+  assert.equal(fetchButton.disabled, false);
+
+  fetchButton.listeners.click();
+  assert.equal(fixture.messages[1].pageUrl, "https://example.com/second");
 });
 
 test("popup disables Fetch media on tabs with embedded URL credentials", async () => {

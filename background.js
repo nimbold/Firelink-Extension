@@ -674,7 +674,7 @@ function bindMediaDiscoveryDocument(session, documentId, frameId, windowId) {
   const pendingSnapshotURLs = session.pendingSnapshotURLs.splice(0);
   for (const url of pendingSnapshotURLs) {
     mergeMediaDiscoveryCandidate(session, createMediaDiscoveryCandidate(url, {
-      frameId: 0,
+      frameId: session.targetFrameId ?? 0,
       fallbackReferer: session.fallbackReferer,
       observedAt: session.startedAt
     }));
@@ -708,14 +708,14 @@ function bindMediaDiscoveryTabFallback(session, frameId, windowId) {
   const pendingSnapshotURLs = session.pendingSnapshotURLs.splice(0);
   for (const url of pendingSnapshotURLs) {
     mergeMediaDiscoveryCandidate(session, createMediaDiscoveryCandidate(url, {
-      frameId: 0,
+      frameId: session.targetFrameId ?? 0,
       fallbackReferer: session.fallbackReferer,
       observedAt: session.startedAt
     }));
   }
   const pendingUnbound = session.pendingUnboundRequests.splice(0);
   for (const item of pendingUnbound) {
-    if (item.frameId === 0 && item.sourceDocURL && session.fallbackURL && item.sourceDocURL !== session.fallbackURL) {
+    if (item.frameId === 0 && item.sourceDocURL && item.sourceDocURL !== session.canonicalURL) {
       cancelMediaDiscoverySession(session);
       return false;
     }
@@ -726,7 +726,8 @@ function bindMediaDiscoveryTabFallback(session, frameId, windowId) {
       fallbackReferer: session.fallbackReferer,
       observedAt: item.observedAt
     });
-    if (candidate && candidate.url !== session.fallbackURL) {
+    if (candidate && candidate.url !== session.fallbackURL
+      && (session.targetFrameId === null || session.targetFrameId === item.frameId)) {
       mergeMediaDiscoveryCandidate(session, candidate);
     }
   }
@@ -750,10 +751,13 @@ function handleMediaDocumentIdentityPort(port) {
     }
 
     const session = tabId === null ? null : activeMediaDiscoverySessions.get(tabId);
-    if (session?.identityNonce === nonce) {
-      if (!documentId && frameId === 0) {
+    if (session?.identityNonce === nonce && windowIdMatches(session.windowId, windowId)) {
+      if (frameId === session.targetFrameId && frameId !== null
+        && normalizePageMediaURL(sender?.url) === session.fallbackURL) {
+        session.targetDocumentId = documentId;
+      } else if (!documentId && frameId === 0) {
         bindMediaDiscoveryTabFallback(session, frameId, windowId);
-      } else {
+      } else if (frameId === 0) {
         session.documentIdSupported = true;
         session.pendingUnboundRequests.length = 0;
         bindMediaDiscoveryDocument(session, documentId, frameId, windowId);
@@ -888,6 +892,14 @@ async function sendMediaDiscoveryUpdate(session, candidate) {
     return false;
   }
 
+  const selectedFrameStillCurrent = async () => {
+    if (session.targetFrameId === null) return true;
+    if (!session.targetDocumentToken) return false;
+    const snapshot = await requestSelectedMediaFrame(session.tabId, session.targetFrameId, session.fallbackURL);
+    return snapshot?.documentToken === session.targetDocumentToken;
+  };
+  if (!await selectedFrameStillCurrent()) return false;
+
   let retryableFailure = false;
   const sendUpdate = () => sendToFirelink([candidate.url], candidate.referer, {
     // The initial page handoff already owns process launch. A late
@@ -917,7 +929,7 @@ async function sendMediaDiscoveryUpdate(session, candidate) {
     // returning 504. Its admission state makes this one replay safe: it is
     // either a fresh attempt or a duplicate of an attempt that did finish.
     retryableFailure = false;
-    return await sendUpdate();
+    return await selectedFrameStillCurrent() && await sendUpdate();
   } catch (error) {
     // Any non-timeout failure remains intentionally single-shot. The native
     // admission fence prevents an ambiguous response from being replayed.
@@ -1033,6 +1045,13 @@ function observeMediaRequest(details) {
 
   const frameId = mediaDiscoveryFrameId(details?.frameId);
   const documentId = mediaDiscoveryDocumentId(details?.documentId);
+  const frameURL = normalizePageMediaURL(details?.documentUrl);
+  if (session.targetFrameId !== null && frameId === session.targetFrameId
+    && (!session.targetDocumentToken
+      || (frameURL && frameURL !== session.fallbackURL)
+      || (documentId ? documentId !== session.targetDocumentId : frameURL !== session.fallbackURL))) {
+    return;
+  }
   if (!documentId) {
     if (session.documentIdSupported === true) {
       // Browser supports documentId; ignore unbound background/SW requests.
@@ -1055,7 +1074,7 @@ function observeMediaRequest(details) {
       }
       return;
     }
-    if (frameId === 0 && sourceDocURL && session.fallbackURL && sourceDocURL !== session.fallbackURL) {
+    if (frameId === 0 && sourceDocURL && sourceDocURL !== session.canonicalURL) {
       cancelMediaDiscoverySession(session);
       return;
     }
@@ -1087,6 +1106,9 @@ function observeMediaRequest(details) {
     }
   }
 
+  if (session.targetFrameId !== null && frameId !== session.targetFrameId) {
+    return;
+  }
   mergeMediaDiscoveryCandidate(session, createMediaDiscoveryCandidate(details.url, {
     frameId,
     headers: details.requestHeaders,
@@ -1124,7 +1146,19 @@ function normalizeMediaSnapshot(value) {
   };
 }
 
-async function requestMediaSnapshot(tabId, nonce) {
+async function requestSelectedMediaFrame(tabId, frameId, fallbackURL, nonce) {
+  const result = await callExtensionApi(chrome.tabs, "sendMessage", [
+    tabId,
+    { action: MEDIA_SNAPSHOT_MESSAGE_ACTION, includePageURL: true, nonce },
+    { frameId }
+  ]);
+  if (!result.ok || normalizePageMediaURL(result.value?.pageURL) !== fallbackURL) return null;
+  const documentToken = result.value?.documentToken;
+  if (typeof documentToken !== "string" || !/^[a-f0-9]{32}$/.test(documentToken)) return null;
+  return { ...normalizeMediaSnapshot(result.value), documentToken };
+}
+
+async function requestMediaSnapshot(tabId, nonce, targetFrameId, fallbackURL) {
   if (mediaDiscoveryTabId(tabId) === null || !chrome.tabs?.sendMessage) {
     return { urls: [] };
   }
@@ -1135,6 +1169,9 @@ async function requestMediaSnapshot(tabId, nonce) {
     { action: MEDIA_SNAPSHOT_MESSAGE_ACTION, nonce },
     { frameId: 0 }
   ]);
+  if (targetFrameId !== null) {
+    return await requestSelectedMediaFrame(tabId, targetFrameId, fallbackURL, nonce) || { urls: [] };
+  }
   if (topResult.ok) {
     collectedURLs.push(...normalizeMediaSnapshot(topResult.value).urls);
   }
@@ -1251,11 +1288,13 @@ function startMediaDiscoverySession(options = {}) {
     };
   }
 
+  const targetFrameId = mediaDiscoveryFrameId(options.targetFrameId);
   const existing = activeMediaDiscoverySessions.get(tabId);
   if (existing && !existing.closed) {
     const requestedWindowId = mediaDiscoveryWindowId(options.windowId);
     if (existing.windowId === requestedWindowId
       && existing.fallbackURL === fallbackURL
+      && existing.targetFrameId === targetFrameId
       && !(options.replaceCompletedInitialSession === true && existing.initialSettled)) {
       return existing;
     }
@@ -1271,8 +1310,12 @@ function startMediaDiscoverySession(options = {}) {
     windowId: mediaDiscoveryWindowId(options.windowId),
     tab: options.tab || { id: tabId, windowId: options.windowId, url: fallbackURL },
     handoffId: normalizeMediaHandoffId(options.handoffId),
+    canonicalURL,
     fallbackURL,
-    fallbackReferer: canonicalURL || fallbackURL,
+    targetFrameId,
+    targetDocumentId: null,
+    targetDocumentToken: null,
+    fallbackReferer: normalizeObservedMediaReferer(options.fallbackReferer, fallbackURL),
     startedAt,
     expiresAt: startedAt + MEDIA_DISCOVERY_SESSION_MS,
     startupWaitExtended: false,
@@ -1316,7 +1359,7 @@ function startMediaDiscoverySession(options = {}) {
   installMediaDiscoveryObserver(session);
   session.timer = setTimeout(() => finishMediaDiscoverySession(session), MEDIA_DISCOVERY_SESSION_MS);
 
-  void requestMediaSnapshot(tabId, session.identityNonce).then(snapshot => {
+  void requestMediaSnapshot(tabId, session.identityNonce, targetFrameId, fallbackURL).then(snapshot => {
     if (session.closed) {
       return;
     }
@@ -1324,11 +1367,12 @@ function startMediaDiscoverySession(options = {}) {
     // binds the initiating top-frame document. A same-URL reload can
     // otherwise contribute a manifest from the wrong document. Browsers that
     // cannot provide that identity use the canonical page fallback.
+    session.targetDocumentToken = snapshot.documentToken || null;
     session.pendingSnapshotURLs = snapshot.urls;
     if (!session.contentDocumentBound) return;
     for (const url of session.pendingSnapshotURLs.splice(0)) {
       mergeMediaDiscoveryCandidate(session, createMediaDiscoveryCandidate(url, {
-        frameId: 0,
+        frameId: session.targetFrameId ?? 0,
         fallbackReferer: session.fallbackReferer,
         observedAt: session.startedAt
       }));
@@ -3540,6 +3584,7 @@ function resolveMediaFetchTarget(tab, requestedURL, options = {}) {
   const handoffId = nextMediaHandoffId();
   const directManifestURL = normalizeMediaManifestURL(requestedURL);
   const canonicalPageURL = normalizePageMediaURL(tab?.url);
+  const referer = normalizeObservedMediaReferer(options.sourceReferer, canonicalPageURL || requestedURL);
   if (options.preferSrcUrl === true) {
     // A context-menu link is an explicit user-selected source. Discovery of
     // the active tab must not replace it with an unrelated player manifest.
@@ -3548,7 +3593,7 @@ function resolveMediaFetchTarget(tab, requestedURL, options = {}) {
       session: null,
       target: {
         url: requestedURL,
-        referer: normalizeObservedMediaReferer(canonicalPageURL, requestedURL),
+        referer,
         headers: []
       }
     };
@@ -3559,7 +3604,7 @@ function resolveMediaFetchTarget(tab, requestedURL, options = {}) {
       session: null,
       target: {
         url: directManifestURL,
-        referer: normalizeObservedMediaReferer(canonicalPageURL, directManifestURL),
+        referer,
         headers: []
       }
     };
@@ -3586,7 +3631,8 @@ function resolveMediaFetchTarget(tab, requestedURL, options = {}) {
     keepAlivePort: options._mediaDiscoveryKeepAlivePort,
     canonicalURL: canonicalPageURL,
     fallbackURL: requestedURL,
-    fallbackReferer: canonicalPageURL || requestedURL,
+    fallbackReferer: referer,
+    targetFrameId: options.targetFrameId,
     replaceCompletedInitialSession: options.replaceCompletedInitialSession === true
   });
   return {
@@ -3594,7 +3640,7 @@ function resolveMediaFetchTarget(tab, requestedURL, options = {}) {
     session,
     target: {
       url: requestedURL,
-      referer: canonicalPageURL || requestedURL,
+      referer,
       headers: []
     }
   };
@@ -3605,10 +3651,13 @@ function mediaFetchRequestKey(tab, options = {}) {
   if (tabId === null) {
     return null;
   }
-  const requestedURL = options.preferSrcUrl === true
-    ? normalizePageMediaURL(options.srcUrl) || normalizePageMediaURL(tab?.url)
-    : normalizePageMediaURL(tab?.url) || normalizePageMediaURL(options.srcUrl);
-  return `${tabId}\u0000${requestedURL || ""}`;
+  return JSON.stringify([
+    tabId,
+    mediaFetchPageURL(tab, options),
+    options.preferSrcUrl === true,
+    options.targetFrameId ?? null,
+    options.sourceReferer ?? null
+  ]);
 }
 
 function fetchMediaForTab(tab, options = {}) {
@@ -3742,10 +3791,12 @@ async function fetchMediaForTabInternal(tab, options = {}) {
   }
 }
 
+function mediaFetchPageURL(tab, options) {
+  return normalizePageMediaURL(options.srcUrl) || normalizePageMediaURL(tab?.url);
+}
+
 async function performMediaFetchForTab(tab, options = {}) {
-  const pageURL = options.preferSrcUrl === true
-    ? normalizePageMediaURL(options.srcUrl) || normalizePageMediaURL(tab?.url)
-    : normalizePageMediaURL(tab?.url) || normalizePageMediaURL(options.srcUrl);
+  const pageURL = mediaFetchPageURL(tab, options);
   if (!pageURL) {
     if (options.notifyOnFailure !== false) {
       notify(
@@ -4170,6 +4221,65 @@ function handleSelectedLinkResponse(response, info, tab, frameId, reason) {
   return handleSelectedLinkFallback(info, tab, frameId, selectionText, reason);
 }
 
+function injectContextMenuContentScript(tabId, frameId) {
+  return callExtensionApi(chrome.scripting, "executeScript", [{
+    target: { tabId, frameIds: [frameId] },
+    files: ["content.js"]
+  }]);
+}
+
+function notifyUnsupportedContextMenuLink() {
+  notify(
+    backgroundText("notifications", "noLinksTitle", "No downloadable links found"),
+    backgroundText(
+      "notifications",
+      "unsupportedLinkMessage",
+      "This link uses an unsupported scheme and cannot be downloaded."
+    )
+  );
+}
+
+async function sendBrowserLocalTorrentFromContextMenu(info, tab) {
+  const tabId = mediaDiscoveryTabId(tab?.id);
+  if (tabId === null || !chrome.tabs?.sendMessage) {
+    notifyUnsupportedContextMenuLink();
+    return;
+  }
+
+  const frameId = contextMenuFrameId(info);
+  const args = [tabId, { action: "extractBrowserLocalTorrentV1", url: info.linkUrl }, { frameId }];
+  const keepAlive = connectMediaDiscoveryKeepAlive(tabId);
+  try {
+    let result = await callExtensionApi(chrome.tabs, "sendMessage", args);
+    if ((!result.ok || result.value == null) && chrome.scripting?.executeScript) {
+      const injected = await injectContextMenuContentScript(tabId, frameId);
+      if (injected.ok) result = await callExtensionApi(chrome.tabs, "sendMessage", args);
+    }
+
+    const payload = result.ok ? result.value : null;
+    const clickedPage = normalizePageMediaURL(info.frameUrl
+      || (frameId === 0 ? contextMenuReferer(info, tab) : null));
+    const observedPage = normalizePageMediaURL(payload?.sourceURL);
+    const sourceURL = observedPage || clickedPage || normalizePageMediaURL(contextMenuReferer(info, tab));
+    if (!payload?.ok || !sourceURL || !isValidTorrentBytesPayload(payload.torrentBytesBase64)
+      || (clickedPage && observedPage && clickedPage !== observedPage)) {
+      notifyUnsupportedContextMenuLink();
+      return;
+    }
+
+    await sendToFirelink([sourceURL], sourceURL, {
+      tabId,
+      cookieStoreId: tab?.cookieStoreId,
+      incognito: tab?.incognito === true,
+      torrent: true,
+      torrentBytesBase64: payload.torrentBytesBase64,
+      filename: typeof payload.filename === "string" ? payload.filename : "download.torrent"
+    });
+  } finally {
+    releaseMediaDiscoveryKeepAlive(keepAlive);
+  }
+}
+
 async function requestSelectionResponse(tabId, frameId) {
   const messageArguments = [
     tabId,
@@ -4189,10 +4299,7 @@ async function requestSelectionResponse(tabId, frameId) {
     };
   }
 
-  const injected = await callExtensionApi(chrome.scripting, "executeScript", [{
-    target: { tabId, frameIds: [frameId] },
-    files: ["content.js"]
-  }]);
+  const injected = await injectContextMenuContentScript(tabId, frameId);
   if (!injected.ok) {
     return { response: null, reason: "injection-unavailable" };
   }
@@ -4255,10 +4362,18 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   void tabLookup
     .then(result => {
       if (!result.ok) {
-        sendResponse({ ok: false });
+        sendResponse({ ok: false, staleTab: requestedTabId !== null });
         return;
       }
       const tab = Array.isArray(result.value) ? result.value[0] || null : result.value || null;
+      if (!tab || tab.active === false
+        || (requestedTabId !== null && mediaDiscoveryTabId(tab.id) !== requestedTabId)
+        || (request.windowId != null && tab.windowId !== request.windowId)
+        || (request.pageUrl != null
+          && normalizePageMediaURL(tab.url) !== normalizePageMediaURL(request.pageUrl))) {
+        sendResponse({ ok: false, staleTab: true });
+        return;
+      }
       return fetchMediaForTab(tab, { notifyOnSuccess: false })
         .then(result => sendResponse({
           ok: result.accepted,
@@ -4277,49 +4392,13 @@ chrome.contextMenus?.onClicked?.addListener((info, tab) => {
   if (info.menuItemId === "download-with-firelink") {
     if (info.linkUrl) {
       if (isBrowserLocalTorrentURL(info.linkUrl)) {
-        const frameId = contextMenuFrameId(info);
-        if (Number.isSafeInteger(tab?.id) && tab.id >= 0 && chrome.tabs?.sendMessage) {
-          void callExtensionApi(chrome.tabs, "sendMessage", [
-            tab.id,
-            { action: "extractBrowserLocalTorrentV1", url: info.linkUrl },
-            { frameId }
-          ]).then(result => {
-            const payload = result.ok ? result.value : null;
-            const sourceURL = normalizePageMediaURL(payload?.sourceURL)
-              || normalizePageMediaURL(contextMenuReferer(info, tab));
-            if (payload?.ok && sourceURL && isValidTorrentBytesPayload(payload.torrentBytesBase64)) {
-              sendContextMenuHandoff([sourceURL], sourceURL, {
-                tabId: tab?.id,
-                cookieStoreId: tab?.cookieStoreId,
-                incognito: tab?.incognito === true,
-                torrent: true,
-                torrentBytesBase64: payload.torrentBytesBase64,
-                filename: typeof payload.filename === "string" ? payload.filename : "download.torrent"
-              });
-              return;
-            }
-            notify(
-              backgroundText("notifications", "noLinksTitle", "No downloadable links found"),
-              backgroundText(
-                "notifications",
-                "unsupportedLinkMessage",
-                "This link uses an unsupported scheme and cannot be downloaded."
-              )
-            );
-          });
-        }
+        void sendBrowserLocalTorrentFromContextMenu(info, tab)
+          .catch(error => reportContextMenuHandoffFailure("torrent context-menu", error));
         return;
       }
       const normalizedLink = normalizeURL(info.linkUrl);
       if (!normalizedLink) {
-        notify(
-          backgroundText("notifications", "noLinksTitle", "No downloadable links found"),
-          backgroundText(
-            "notifications",
-            "unsupportedLinkMessage",
-            "This link uses an unsupported scheme and cannot be downloaded."
-          )
-        );
+        notifyUnsupportedContextMenuLink();
         return;
       }
       sendContextMenuHandoff([normalizedLink], contextMenuReferer(info, tab), {
@@ -4348,6 +4427,8 @@ chrome.contextMenus?.onClicked?.addListener((info, tab) => {
       // direct source; non-HTTP(S) links (e.g. javascript:, magnet:) and
       // iframe fallback URLs for blob: <video> elements must run discovery.
       srcUrl: selectedSource,
+      sourceReferer: directMediaSource ? contextMenuReferer(info, tab) : frameFallbackSource,
+      targetFrameId: frameFallbackSource ? contextMenuFrameId(info) : null,
       preferSrcUrl: Boolean(directMediaSource),
       notifyOnSuccess: true
     }).catch(error => reportContextMenuHandoffFailure("media context-menu", error));

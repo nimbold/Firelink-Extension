@@ -51,6 +51,15 @@
     }
   }
 
+  let mediaDocumentToken;
+  function currentMediaDocumentToken() {
+    if (!mediaDocumentToken && globalThis.crypto?.getRandomValues) {
+      mediaDocumentToken = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        byte => byte.toString(16).padStart(2, "0")).join("");
+    }
+    return mediaDocumentToken;
+  }
+
   function collectMediaSnapshot() {
     const urls = [];
     const seen = new Set();
@@ -843,7 +852,12 @@
         return false;
       }
       sendMediaDocumentIdentity(request?.nonce);
-      sendResponse(collectMediaSnapshot());
+      const snapshot = collectMediaSnapshot();
+      if (request.includePageURL === true) {
+        snapshot.pageURL = document.location?.href;
+        snapshot.documentToken = currentMediaDocumentToken();
+      }
+      sendResponse(snapshot);
       return false;
     });
   }

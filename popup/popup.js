@@ -350,6 +350,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const hostname = currentHostname();
       hostnameSpan.textContent = hostname;
       void callBrowserApi(chrome.storage.local, 'get', [['siteToggles']]).then((result) => {
+        if (state.activeTab !== tab) return;
         const values = result.ok ? result.value : null;
         if (!values || typeof values.siteToggles !== 'object'
           || Array.isArray(values.siteToggles)) {
@@ -448,9 +449,14 @@ document.addEventListener('DOMContentLoaded', () => {
     void callBrowserApi(chrome.runtime, 'sendMessage', [{
       action: 'fetchMediaForActiveTab',
       tabId: state.activeTab.id,
-      windowId: state.activeTab.windowId
+      windowId: state.activeTab.windowId,
+      pageUrl: state.activeTab.url
     }]).then((result) => {
       const response = result.ok ? result.value : null;
+      if (response?.staleTab === true) {
+        loadActiveTab();
+        return;
+      }
       if (!response?.ok) {
         // A missing/error reply from the background does not prove that the
         // Firelink POST was never accepted. Keep the action fenced until the
