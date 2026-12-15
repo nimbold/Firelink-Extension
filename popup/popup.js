@@ -52,11 +52,17 @@ document.addEventListener('DOMContentLoaded', () => {
   const fetchMediaBtn = document.getElementById('fetch-media-btn');
   const mediaStatus = document.getElementById('media-status');
   const manifest = chrome.runtime.getManifest?.();
-  const hasPageCapture = !manifest || Boolean(manifest.content_scripts?.length);
-  if (!hasPageCapture) {
-    fetchMediaBtn.hidden = true;
+  const permissions = Array.isArray(manifest?.permissions) ? manifest.permissions : [];
+  const hasDownloadCapture = !manifest || permissions.includes('downloads');
+  const hasMediaFetch = !manifest
+    || Boolean(manifest.content_scripts?.length)
+    || permissions.includes('activeTab');
+  if (!hasDownloadCapture) {
     document.getElementById('capture-downloads-row').hidden = true;
     siteSettingRow.hidden = true;
+  }
+  if (!hasMediaFetch) {
+    fetchMediaBtn.hidden = true;
   }
   const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
   const state = {
@@ -331,7 +337,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   const loadActiveTab = () => {
-    if (!hasPageCapture) return;
+    if (!hasDownloadCapture && !hasMediaFetch) return;
     void callBrowserApi(chrome.tabs, 'query', [{ active: true, currentWindow: true }]).then((result) => {
       const tabs = result.ok ? result.value : null;
       if (!Array.isArray(tabs)) {
@@ -341,7 +347,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       const tab = tabs.length > 0 && tabs[0]?.url ? tabs[0] : null;
       setMediaStatusForTab(tab);
-      if (!isMediaFetchableTab(tab)) {
+      if (!hasDownloadCapture || !isMediaFetchableTab(tab)) {
         siteSettingRow.hidden = true;
         return;
       }

@@ -28,7 +28,9 @@ test("rebuilds only the selected browser packages and removes stale Safari files
     const manifest = readJson(path.join(safari, "manifest.json"));
     assert.deepEqual(manifest.host_permissions, ["http://127.0.0.1/*"]);
     assert.equal(manifest.content_scripts, undefined);
-    assert.equal(fs.existsSync(path.join(safari, "content.js")), false);
+    assert.equal(manifest.background.persistent, false);
+    assert.deepEqual(manifest.permissions, ["contextMenus", "storage", "alarms", "activeTab", "scripting"]);
+    assert.equal(fs.existsSync(path.join(safari, "content.js")), true);
   } finally {
     fs.rmSync(outputRoot, { recursive: true, force: true });
   }
@@ -43,9 +45,10 @@ test("builds an installable Safari ZIP with the manifest at the archive root", {
     const entries = execFileSync("unzip", ["-Z1", zip], { encoding: "utf8" }).trim().split("\n");
     assert.ok(entries.includes("manifest.json"));
     assert.ok(entries.includes("background.js"));
-    assert.ok(!entries.includes("content.js"));
+    assert.ok(entries.includes("content.js"));
     const manifest = JSON.parse(execFileSync("unzip", ["-p", zip, "manifest.json"], { encoding: "utf8" }));
-    assert.deepEqual(manifest.permissions, ["contextMenus", "storage", "alarms"]);
+    assert.equal(manifest.background.persistent, false);
+    assert.deepEqual(manifest.permissions, ["contextMenus", "storage", "alarms", "activeTab", "scripting"]);
     assert.deepEqual(manifest.host_permissions, ["http://127.0.0.1/*"]);
   } finally {
     fs.rmSync(outputRoot, { recursive: true, force: true });

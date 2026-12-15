@@ -38,6 +38,7 @@ Store updates follow their own review schedule. Check the installed version in y
 - **Firefox 140+:** Install from [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/firelink-companion/).
 - **Other Chromium browsers:** Download `firelink-chromium.zip` from [the latest release](https://github.com/nimbold/Firelink-Extension/releases/latest).
   Follow the [manual installation guide](#manual-chromium-installation).
+- **Safari (macOS preview):** Follow the [Safari installation guide](#safari-installation-macos-preview).
 
 After installation:
 
@@ -158,25 +159,45 @@ npm run build
 
 The build writes load-unpacked packages to `dist/firefox/` and `dist/chromium/`.
 
-### Safari temporary preview
+### Safari installation (macOS preview)
 
-Build the preview with `npm run build:safari`. The archive is
-`dist/firelink-safari-preview.zip`.
+#### Step 1: Get `firelink-safari-preview.zip`
 
-1. In Safari Settings, enable **Show features for web developers** under
-   **Advanced**.
-2. In **Developer**, choose **Add Temporary Extension…** and select the ZIP.
-   Safari may ask you to authenticate the unsigned extension.
-3. Open the Firelink Companion popup and pair it with a Firelink build that
-   supports Safari handoff. Use the pairing token from Firelink’s settings.
-4. Right-click a public download link and choose **Download with Firelink**.
-   Review the incoming transfer in Firelink’s Add window.
+Download `firelink-safari-preview.zip` from [the latest release](https://github.com/nimbold/Firelink-Extension/releases/latest), or build it locally from this repository:
 
-Safari removes the temporary extension when Safari quits or after 24 hours.
-Load the ZIP again to resume using it, and re-pair if Safari clears its
-extension settings. The preview supports manual direct-link handoff.
+```sh
+npm ci
+npm run build:safari
+```
 
-### Safari Xcode development
+That writes `dist/firelink-safari-preview.zip`.
+
+#### Step 2: Load the extension in Safari
+
+1. Open **Safari → Settings → Advanced** and check **Show features for web developers**.
+2. In Safari's menu bar, open **Developer → Add Temporary Extension…** and select `firelink-safari-preview.zip`.
+3. If macOS asks for confirmation for an unsigned temporary extension, approve it.
+4. Confirm **Firelink Companion** is enabled in **Safari → Settings → Extensions**.
+
+#### Step 3: Pair with Firelink
+
+1. Open the **Firelink** desktop app and go to **Settings → Integrations**.
+2. Click **Copy** next to the pairing token.
+3. Click the **Firelink Companion** icon in Safari's toolbar, paste the token, and click **Save**.
+
+#### What works in Safari
+
+- **Normal downloads:** Right-click any public download link → **Download with Firelink**.
+- **Media downloads:** Click **Fetch media** in the toolbar popup, or right-click a page, link, or video → **Fetch media with Firelink**.
+- **Torrents:** Right-click any `magnet:` link, `.torrent` URL, or browser-local torrent link → **Download with Firelink**.
+- **Selected links:** Highlight links on a page, right-click → **Download selected links with Firelink**.
+
+> **Safari limitations:**
+> - **Automatic download capture is not available in Safari** because Apple Safari does not implement the `browser.downloads` WebExtension API. Use the right-click menu or popup **Fetch media** button instead.
+> - **Temporary extensions expire** when Safari quits or after 24 hours. Reload `firelink-safari-preview.zip` from **Developer → Add Temporary Extension…** to continue using it, or build a persistent local app with Xcode below.
+> - **Authenticated normal links** (sites requiring Safari session cookies) do not forward Safari cookies in preview mode because the preview requests minimal permissions (`activeTab`, `scripting`, `contextMenus`, `storage`, `alarms`) without `<all_urls>` or `cookies`.
+
+### Safari Xcode development (persistent local build)
 
 Build the prototype from this repository and package it with Xcode:
 

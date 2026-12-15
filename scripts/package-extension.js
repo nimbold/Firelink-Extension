@@ -64,13 +64,17 @@ function buildSafariPrototype(outputRoot = path.join(rootDir, "dist")) {
   const destination = path.join(outputRoot, "safari");
   fs.rmSync(destination, { recursive: true, force: true });
   fs.mkdirSync(destination, { recursive: true });
-  for (const entry of sharedEntries.filter(entry => entry !== "content.js")) {
+  for (const entry of sharedEntries) {
     copyEntry(rootDir, destination, entry);
   }
   const manifest = readManifest();
   delete manifest.browser_specific_settings;
   delete manifest.content_scripts;
-  manifest.permissions = ["contextMenus", "storage", "alarms"];
+  manifest.background = {
+    ...(manifest.background || {}),
+    persistent: false
+  };
+  manifest.permissions = ["contextMenus", "storage", "alarms", "activeTab", "scripting"];
   manifest.host_permissions = ["http://127.0.0.1/*"];
   writeManifest(destination, manifest);
   return destination;
@@ -84,7 +88,7 @@ function buildSafariPreview(outputRoot = path.join(rootDir, "dist")) {
   try {
     const safari = buildSafariPrototype(staging);
     execFileSync("zip", ["-q", "-X", "-r", temporaryArchive, "manifest.json",
-      ...sharedEntries.filter(entry => entry !== "content.js")], { cwd: safari });
+      ...sharedEntries], { cwd: safari });
     fs.renameSync(temporaryArchive, archive);
     return archive;
   } finally {

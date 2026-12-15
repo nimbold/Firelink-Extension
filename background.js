@@ -245,7 +245,16 @@ function buildContextMenuItems() {
     }
   ];
   const manifest = chrome.runtime.getManifest?.();
-  return manifest && !manifest.content_scripts?.length ? items.slice(0, 1) : items;
+  if (!manifest) return items;
+  const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : [];
+  const hasContentScripts = Boolean(manifest.content_scripts?.length);
+  const hasSelectionCapture = hasContentScripts || permissions.includes("scripting");
+  const hasMediaFetch = hasContentScripts || permissions.includes("activeTab");
+  return items.filter(item => {
+    if (item.id === "download-selected-with-firelink") return hasSelectionCapture;
+    if (item.id === "fetch-media-with-firelink") return hasMediaFetch;
+    return true;
+  });
 }
 
 function updateContextMenuTitles() {

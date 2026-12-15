@@ -550,6 +550,48 @@ test("the Safari package offers only link handoff and works without the browser 
   assert.equal(requests[0].payload.silent, false);
 });
 
+test("the Safari preview manifest enables link, selection, and media handoff without downloads or webRequest APIs", async () => {
+  const requests = [];
+  const fixture = createBackgroundContext(async (path, _token, request) => {
+    requests.push({ path, payload: request.payload });
+    return { ok: true };
+  }, {
+    omitDownloadsApi: true,
+    omitCookiesApi: true,
+    manifest: {
+      permissions: ["contextMenus", "storage", "alarms", "activeTab", "scripting"],
+      host_permissions: ["http://127.0.0.1/*"]
+    }
+  });
+
+  assert.equal(fixture.listeners.downloadCreated, undefined);
+  assert.deepEqual(
+    Array.from(vm.runInContext("buildContextMenuItems().map(item => item.id)", fixture.context)),
+    [
+      "download-with-firelink",
+      "download-selected-with-firelink",
+      "fetch-media-with-firelink"
+    ]
+  );
+
+  fixture.listeners.contextMenu({
+    menuItemId: "download-with-firelink",
+    linkUrl: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+  }, { id: 12, url: "https://example.com/torrents" });
+  await new Promise(resolve => setImmediate(resolve));
+
+  fixture.listeners.contextMenu({
+    menuItemId: "fetch-media-with-firelink",
+    pageUrl: "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+  }, { id: 12, url: "https://www.youtube.com/watch?v=jNQXAC9IVRw", active: true });
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].payload.urls[0], "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567");
+  assert.equal(requests[1].payload.urls[0], "https://www.youtube.com/watch?v=jNQXAC9IVRw");
+  assert.equal(requests[1].payload.media, true);
+});
+
 test("supports Promise-based WebExtensions APIs for automatic capture", async () => {
   let payload = null;
   const fixture = createBackgroundContext(async (_path, _token, request) => {
