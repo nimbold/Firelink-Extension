@@ -755,12 +755,15 @@ function handleMediaDocumentIdentityPort(port) {
       if (frameId === session.targetFrameId && frameId !== null
         && normalizePageMediaURL(sender?.url) === session.fallbackURL) {
         session.targetDocumentId = documentId;
-      } else if (!documentId && frameId === 0) {
-        bindMediaDiscoveryTabFallback(session, frameId, windowId);
-      } else if (frameId === 0) {
-        session.documentIdSupported = true;
-        session.pendingUnboundRequests.length = 0;
-        bindMediaDiscoveryDocument(session, documentId, frameId, windowId);
+      }
+      if (frameId === 0) {
+        if (!documentId) {
+          bindMediaDiscoveryTabFallback(session, frameId, windowId);
+        } else {
+          session.documentIdSupported = true;
+          session.pendingUnboundRequests.length = 0;
+          bindMediaDiscoveryDocument(session, documentId, frameId, windowId);
+        }
       }
     }
 
@@ -1161,6 +1164,10 @@ async function requestSelectedMediaFrame(tabId, frameId, fallbackURL, nonce) {
 async function requestMediaSnapshot(tabId, nonce, targetFrameId, fallbackURL) {
   if (mediaDiscoveryTabId(tabId) === null || !chrome.tabs?.sendMessage) {
     return { urls: [] };
+  }
+
+  if (targetFrameId === 0) {
+    return await requestSelectedMediaFrame(tabId, 0, fallbackURL, nonce) || { urls: [] };
   }
 
   const collectedURLs = [];

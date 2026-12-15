@@ -5216,6 +5216,47 @@ test("a same-URL iframe replacement cannot upgrade the original handoff", async 
   assert.equal(payloads[0].media_phase, "initial");
 });
 
+test("top-frame targetFrameId=0 discovery binds document identity once and upgrades", async () => {
+  const clock = createFakeDiscoveryClock();
+  const payloads = [];
+  let snapshotRequests = 0;
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  }, {
+    Date: clock.Date,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    mediaSnapshotResponse: (_tabId, message) => {
+      if (message?.nonce && message?.includePageURL === true) {
+        snapshotRequests += 1;
+      }
+      return {
+        pageURL: "https://example.com/watch",
+        documentToken: "c".repeat(32),
+        urls: ["https://cdn.example/top-frame-stream.m3u8"]
+      };
+    },
+    mediaDocumentIdByTab: { 88: "doc-top-88" }
+  });
+
+  const handoff = vm.runInContext(
+    'fetchMediaForTab({ id: 88, url: "https://example.com/watch", active: true }, { targetFrameId: 0, notifyOnFailure: false })',
+    fixture.context
+  );
+  const result = await handoff;
+  await clock.advance(8000);
+  await result.discoveryDone;
+
+  const mediaPayloads = payloads.filter(p => p && Array.isArray(p.urls));
+  assert.equal(snapshotRequests, 1);
+  assert.equal(mediaPayloads.length, 2);
+  assert.equal(mediaPayloads[0].media_phase, "initial");
+  assert.equal(mediaPayloads[1].phase, "discovered");
+  assert.equal(mediaPayloads[1].urls.length, 1);
+  assert.equal(mediaPayloads[1].urls[0], "https://cdn.example/top-frame-stream.m3u8");
+});
+
 test("media discovery rejects a same-URL replacement document at handoff", async () => {
   const clock = createFakeDiscoveryClock();
   let snapshotCalls = 0;
