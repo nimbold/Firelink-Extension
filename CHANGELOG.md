@@ -2,6 +2,31 @@
 
 All notable changes to Firelink Companion will be documented in this file.
 
+## [2.2.8] - 2026-12-15
+
+This patch release adds a macOS Safari preview requested by the Reddit community, improves Google Drive download handoffs, and keeps media and frame handoffs reliably tied to their source tab.
+
+### New features
+
+- **Safari preview for macOS** (from Reddit community requests)
+  - Load `firelink-safari-preview.zip` directly in Safari as a temporary extension or build a persistent local app with Xcode.
+  - Send direct download links, `magnet:` links, `.torrent` URLs, and browser-local Torrent links from the right-click menu.
+  - Fetch media from the toolbar popup or context menu, and batch selected links from a page.
+  - Show only Safari-supported controls in the popup and menus while keeping local pairing signed.
+
+### Improvements
+
+- Forward Google Drive cookies across HTTPS Drive download origins when capturing authenticated Drive downloads (from Reddit community requests).
+
+### Fixes
+
+- Keep **Fetch media** and embedded-player discovery tied to the active tab and selected frame, including top-frame pages and tabs that navigate while the popup is open.
+- Recover reliably when a frame listener is unavailable for browser-local `.torrent` links.
+
+### Compatibility
+
+- Pair Companion 2.2.8 with [Firelink 1.6.1](https://github.com/nimbold/Firelink/releases/tag/v1.6.1) from the [Firelink repository](https://github.com/nimbold/Firelink).
+
 ## [2.2.7] - 2026-12-07
 
 This patch release improves media discovery, context-menu downloads, and browser-local Torrent handoffs.
