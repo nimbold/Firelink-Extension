@@ -60,6 +60,19 @@
     return mediaDocumentToken;
   }
 
+  function* queryOpenRoots(selector) {
+    const roots = new Set([document]);
+    for (const root of roots) {
+      if (typeof root?.querySelectorAll !== "function") continue;
+      yield* root.querySelectorAll(selector);
+      if (roots.size >= 64) continue;
+      for (const element of root.querySelectorAll("*")) {
+        if (element?.shadowRoot) roots.add(element.shadowRoot);
+        if (roots.size >= 64) break;
+      }
+    }
+  }
+
   function collectMediaSnapshot() {
     const urls = [];
     const seen = new Set();
@@ -85,7 +98,7 @@
       const entries = typeof performanceAPI?.getEntriesByType === "function"
         ? performanceAPI.getEntriesByType("resource")
         : [];
-      for (const entry of Array.from(entries || [])) {
+      for (const entry of entries || []) {
         add(entry?.name);
         if (urls.length >= maxMediaSnapshotURLs) {
           return { urls };
@@ -96,10 +109,7 @@
     }
 
     try {
-      const elements = typeof document.querySelectorAll === "function"
-        ? document.querySelectorAll("audio, video, source")
-        : [];
-      for (const element of Array.from(elements || [])) {
+      for (const element of queryOpenRoots("audio, video, source")) {
         add(element?.currentSrc);
         add(element?.src);
         if (typeof element?.getAttribute === "function") {
@@ -807,7 +817,7 @@
           return false;
         }
         let matchedAnchor = null;
-        for (const anchor of document.querySelectorAll("a[href]")) {
+        for (const anchor of queryOpenRoots("a[href]")) {
           const descriptor = browserLocalTorrentDescriptor(anchor);
           if (descriptor && descriptor.url === parsed.href) {
             matchedAnchor = anchor;

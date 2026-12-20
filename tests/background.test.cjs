@@ -6499,3 +6499,194 @@ test("download-with-firelink notifies on unsupported schemes and prefers frameUr
   assert.equal(payloads.length, 1);
   assert.equal(payloads[0].referer, "https://player.example/embed");
 });
+
+test("extractURLsFromText preserves balanced trailing parentheses and brackets", () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  const text = [
+    "(https://example.com/archive(1))",
+    "https://en.wikipedia.org/wiki/File_(computing).",
+    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Release_[1080p]"
+  ].join(" ");
+  const urls = fixture.context.extractURLsFromText(text);
+  assert.deepEqual(Array.from(urls), [
+    "https://example.com/archive(1)",
+    "https://en.wikipedia.org/wiki/File_(computing)",
+    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Release_[1080p]"
+  ]);
+});
+
+test("resolveCookieStoreId matches Chromium incognito cookie store by tabId", async () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  fixture.context.chrome.cookies.getAllCookieStores = callback => {
+    const stores = [
+      { id: "0", tabIds: [1, 2] },
+      { id: "1", tabIds: [42] }
+    ];
+    if (typeof callback === "function") {
+      callback(stores);
+      return;
+    }
+    return Promise.resolve(stores);
+  };
+  const storeId = await fixture.context.resolveCookieStoreId({ incognito: true, tabId: 42 });
+  assert.equal(storeId, "1");
+});
+
+test("media discovery demotes subtitle playlists below master playlists and ignores hash updates", async () => {
+  const clock = createFakeDiscoveryClock();
+  const payloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  }, {
+    Date: clock.Date,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    mediaSnapshotResponse: () => ({
+      urls: [
+        "https://cdn.example/master.m3u8",
+        "https://cdn.example/variant_720p.m3u8",
+        "https://cdn.example/subtitles_en.m3u8"
+      ]
+    }),
+    mediaDocumentIdByTab: { 91: "doc-91" }
+  });
+
+  fixture.listeners.contextMenu(
+    {
+      menuItemId: "fetch-media-with-firelink",
+      mediaType: "video",
+      srcUrl: "blob:https://example.com/player"
+    },
+    { id: 91, url: "https://example.com/watch", active: true }
+  );
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Hash-only URL update must not cancel the active media discovery session.
+  fixture.listeners.tabUpdated(91, { url: "https://example.com/watch#t=30" });
+  emitMediaRequest(fixture, {
+    tabId: 91,
+    frameId: 0,
+    documentId: "doc-91",
+    url: "https://cdn.example/subtitles_en.m3u8",
+    requestHeaders: []
+  });
+
+  await clock.advance(8000);
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(payloads[1]?.urls?.[0], "https://cdn.example/master.m3u8");
+});
+
+test("media context menu falls back to enclosing linkUrl when video srcUrl is blob:", async () => {
+  const payloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  });
+
+  fixture.listeners.contextMenu(
+    {
+      menuItemId: "fetch-media-with-firelink",
+      mediaType: "video",
+      srcUrl: "blob:https://youtube.com/preview-123",
+      linkUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    },
+    { id: 12, url: "https://www.youtube.com/", active: true }
+  );
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].urls[0], "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+  assert.equal(payloads[0].referer, "https://www.youtube.com/");
+});
+
+test("media context menu on embedded iframe uses parent page as Referer", async () => {
+  const payloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  });
+
+  fixture.listeners.contextMenu(
+    {
+      menuItemId: "fetch-media-with-firelink",
+      mediaType: "video",
+      srcUrl: "blob:https://player.vimeo.com/1234",
+      frameId: 5,
+      frameUrl: "https://player.vimeo.com/video/1234"
+    },
+    { id: 19, url: "https://courses.example.com/lesson-1", active: true }
+  );
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].urls[0], "https://player.vimeo.com/video/1234");
+  assert.equal(payloads[0].referer, "https://courses.example.com/lesson-1");
+});
+
+test("nested discovery drains children after a late non-media parent without retaining secrets", async () => {
+  const clock = createFakeDiscoveryClock();
+  const fixture = createBackgroundContext(async () => ({ ok: true }), {
+    Date: clock.Date, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
+    mediaDocumentIdByTab: { 91: "top" }
+  });
+  const session = fixture.context.startMediaDiscoverySession({
+    tabId: 91, fallbackURL: "https://example.com/watch", canonicalURL: "https://example.com/watch"
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  emitMediaRequest(fixture, {
+    tabId: 91, frameId: 3, documentId: "child", parentDocumentId: "middle",
+    url: "https://cdn.example/live.m3u8", requestHeaders: [{ name: "Cookie", value: "secret" }]
+  });
+  assert.doesNotMatch(JSON.stringify(session.pendingDocumentRequests), /secret/);
+  emitMediaRequest(fixture, {
+    tabId: 91, frameId: 2, documentId: "middle", parentDocumentId: "top",
+    url: "https://player.example/script.js"
+  });
+  assert.equal(session.candidates.has("https://cdn.example/live.m3u8"), true);
+  await clock.advance(8000);
+});
+
+test("media links on local pages still require the original active tab", async () => {
+  const payloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  });
+  const tab = { id: 91, url: "file:///tmp/one.html", active: true };
+  fixture.context.chrome.tabs.get = (_id, done) => done({ ...tab, url: "file:///tmp/two.html" });
+  const options = { srcUrl: "https://example.com/movie.mp4", preferSrcUrl: true };
+  await fixture.context.fetchMediaForTab(tab, options);
+  assert.equal(payloads.length, 0);
+  fixture.context.chrome.tabs.get = (_id, done) => done(tab);
+  await fixture.context.fetchMediaForTab(tab, options);
+  assert.equal(payloads.length, 1);
+});
+
+test("a missing private tab cannot fall back to a different cookie store", async () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  fixture.context.chrome.cookies.getAllCookieStores = done => done([{ id: "private", incognito: true, tabIds: [12] }]);
+  assert.equal(await fixture.context.resolveCookieStoreId({ incognito: true, tabId: 99 }), null);
+});
+
+test("script-only snapshots revalidate the top document across same-URL reloads", async () => {
+  for (const [initialId, currentId, expectedCount] of [["doc", "doc", 2], ["doc", "new", 1], [undefined, undefined, 2]]) {
+    const clock = createFakeDiscoveryClock();
+    const payloads = [];
+    const fixture = createBackgroundContext(async (_path, _token, request) => {
+      payloads.push(request.payload);
+      return { ok: true };
+    }, { Date: clock.Date, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout });
+    const url = "https://example.com/watch";
+    delete fixture.context.chrome.webRequest;
+    fixture.context.chrome.tabs.sendMessage = (...args) => args.at(-1)(undefined);
+    fixture.context.chrome.scripting.executeScript = (options, done) => done(options.target.allFrames
+      ? [{ frameId: 0, documentId: initialId, result: { frameURL: url, urls: ["https://cdn.example/movie.mpd"] } }]
+      : [{ frameId: 0, documentId: currentId, result: url }]);
+    const result = await fixture.context.fetchMediaForTab({ id: 12, url, active: true });
+    await clock.advance(8000);
+    await result.discoveryDone;
+    assert.equal(payloads.length, expectedCount);
+  }
+});

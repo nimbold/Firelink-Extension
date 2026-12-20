@@ -388,15 +388,35 @@ function normalizeURL(rawURL, { trimTextDecorations = false } = {}) {
   let trimmed = rawURL.trim();
   if (trimTextDecorations) {
     const leadingWrappers = new Set(["<", "(", "\"", "'", "["]);
-    const trailingPunctuation = new Set([
-      ">", ")", "\"", "'", "]", ".", ",", ";", ":", "!", "?"
+    const unconditionalTrailing = new Set([
+      ">", "\"", "'", ".", ",", ";", ":", "!", "?"
     ]);
+    const countChar = (text, ch) => {
+      let count = 0;
+      for (let index = 0; index < text.length; index += 1) {
+        if (text[index] === ch) count += 1;
+      }
+      return count;
+    };
 
     while (trimmed && leadingWrappers.has(trimmed[0])) {
       trimmed = trimmed.slice(1);
     }
-    while (trimmed && trailingPunctuation.has(trimmed[trimmed.length - 1])) {
-      trimmed = trimmed.slice(0, -1);
+    let excessParens = countChar(trimmed, ")") - countChar(trimmed, "(");
+    let excessBrackets = countChar(trimmed, "]") - countChar(trimmed, "[");
+    while (trimmed) {
+      const last = trimmed[trimmed.length - 1];
+      if (unconditionalTrailing.has(last)) {
+        trimmed = trimmed.slice(0, -1);
+      } else if (last === ")" && excessParens > 0) {
+        excessParens -= 1;
+        trimmed = trimmed.slice(0, -1);
+      } else if (last === "]" && excessBrackets > 0) {
+        excessBrackets -= 1;
+        trimmed = trimmed.slice(0, -1);
+      } else {
+        break;
+      }
     }
   }
 
@@ -680,15 +700,55 @@ function bindMediaDiscoveryDocument(session, documentId, frameId, windowId) {
   session.documentId = documentId;
   session.documentIds.add(documentId);
   session.contentDocumentBound = true;
+  drainPendingSnapshotEntries(session);
+  drainPendingDocumentRequests(session);
+  return true;
+}
+
+function drainPendingSnapshotEntries(session) {
   const pendingSnapshotURLs = session.pendingSnapshotURLs.splice(0);
-  for (const url of pendingSnapshotURLs) {
+  for (const item of pendingSnapshotURLs) {
+    const url = typeof item === "string" ? item : item?.url;
+    const frameId = typeof item === "object" && item !== null && Number.isSafeInteger(item.frameId)
+      ? item.frameId
+      : (session.targetFrameId ?? 0);
+    const fallbackReferer = (typeof item === "object" && item !== null && item.referer)
+      || session.fallbackReferer;
     mergeMediaDiscoveryCandidate(session, createMediaDiscoveryCandidate(url, {
-      frameId: session.targetFrameId ?? 0,
-      fallbackReferer: session.fallbackReferer,
-      observedAt: session.startedAt
+      frameId,
+      fallbackReferer,
+      observedAt: session.startedAt,
+      fromSnapshot: true
     }));
   }
-  return true;
+}
+
+function drainPendingDocumentRequests(session) {
+  if (!Array.isArray(session.pendingDocumentRequests) || session.pendingDocumentRequests.length === 0) {
+    return;
+  }
+  let progressed = true;
+  while (progressed && session.pendingDocumentRequests.length > 0) {
+    progressed = false;
+    const remaining = [];
+    for (const item of session.pendingDocumentRequests) {
+      const parentKnown = item.parentDocumentId && session.documentIds.has(item.parentDocumentId);
+      const isSelectedTarget = session.targetDocumentId && item.documentId === session.targetDocumentId;
+      if (parentKnown || isSelectedTarget) {
+        if (!session.documentIds.has(item.documentId)) {
+          if (session.documentIds.size >= MEDIA_DISCOVERY_MAX_DOCUMENTS) continue;
+          session.documentIds.add(item.documentId);
+          progressed = true;
+        }
+        if (session.targetFrameId === null || session.targetFrameId === item.frameId) {
+          mergeMediaDiscoveryCandidate(session, item.candidate);
+        }
+      } else {
+        remaining.push(item);
+      }
+    }
+    session.pendingDocumentRequests = remaining;
+  }
 }
 
 function settleMediaDocumentIdentityRequest(nonce, documentId) {
@@ -712,29 +772,17 @@ function bindMediaDiscoveryTabFallback(session, frameId, windowId) {
   if (session.windowId !== null && windowId !== null && session.windowId !== windowId) {
     return false;
   }
+  if (session.documentIdSupported === true) return false;
   session.documentIdSupported = false;
   session.contentDocumentBound = true;
-  const pendingSnapshotURLs = session.pendingSnapshotURLs.splice(0);
-  for (const url of pendingSnapshotURLs) {
-    mergeMediaDiscoveryCandidate(session, createMediaDiscoveryCandidate(url, {
-      frameId: session.targetFrameId ?? 0,
-      fallbackReferer: session.fallbackReferer,
-      observedAt: session.startedAt
-    }));
-  }
+  drainPendingSnapshotEntries(session);
   const pendingUnbound = session.pendingUnboundRequests.splice(0);
   for (const item of pendingUnbound) {
     if (item.frameId === 0 && item.sourceDocURL && item.sourceDocURL !== session.canonicalURL) {
       cancelMediaDiscoverySession(session);
       return false;
     }
-    const candidate = createMediaDiscoveryCandidate(item.url, {
-      frameId: item.frameId,
-      headers: item.headers,
-      referer: item.referer,
-      fallbackReferer: session.fallbackReferer,
-      observedAt: item.observedAt
-    });
+    const candidate = item.candidate;
     if (candidate && candidate.url !== session.fallbackURL
       && (session.targetFrameId === null || session.targetFrameId === item.frameId)) {
       mergeMediaDiscoveryCandidate(session, candidate);
@@ -764,6 +812,10 @@ function handleMediaDocumentIdentityPort(port) {
       if (frameId === session.targetFrameId && frameId !== null
         && normalizePageMediaURL(sender?.url) === session.fallbackURL) {
         session.targetDocumentId = documentId;
+        if (documentId && session.documentIds.size < MEDIA_DISCOVERY_MAX_DOCUMENTS) {
+          session.documentIds.add(documentId);
+          drainPendingDocumentRequests(session);
+        }
       }
       if (frameId === 0) {
         if (!documentId) {
@@ -804,6 +856,30 @@ if (chrome.runtime?.onConnect?.addListener) {
   chrome.runtime.onConnect.addListener(handleMediaDocumentIdentityPort);
 }
 
+function mediaCandidatePriority(rawURL) {
+  let pathname = "";
+  try {
+    const parsed = new URL(rawURL);
+    pathname = parsed.pathname.toLowerCase();
+  } catch {
+    return 2;
+  }
+  if (/(?:^|[/_.-])(?:subtitles?|captions?|webvtt|vtt|closed[_-]?captions?|audio[_-]?only|iframe[_-]?playlist|ad[_-]?break|preroll|midroll|bumper)(?:$|[/_.-])/.test(pathname)
+    || /\/(?:subs?|captions?|audio)\//.test(pathname)) {
+    return 1;
+  }
+  return 2;
+}
+
+function isLikelyMasterPlaylist(rawURL) {
+  try {
+    const pathname = new URL(rawURL).pathname.toLowerCase();
+    return /(?:^|[/_.-])(?:master|manifest|index|playlist)(?:$|[/_.-])/.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
 function createMediaDiscoveryCandidate(rawURL, options = {}) {
   const url = normalizeMediaManifestURL(rawURL);
   if (!url) {
@@ -817,6 +893,9 @@ function createMediaDiscoveryCandidate(rawURL, options = {}) {
   return {
     url,
     kind: mediaManifestKind(url),
+    priority: mediaCandidatePriority(url),
+    likelyMaster: isLikelyMasterPlaylist(url),
+    fromSnapshot: options.fromSnapshot === true,
     topFrame: frameId === 0,
     observedAt,
     sequence: ++mediaDiscoverySequence,
@@ -827,13 +906,26 @@ function createMediaDiscoveryCandidate(rawURL, options = {}) {
 }
 
 function compareMediaDiscoveryCandidates(left, right) {
-  // The top document can request a teaser manifest before an embedded player
-  // loads the stream the user selected. Rank observation time across frames,
-  // then use the local sequence to resolve requests received in the same
-  // millisecond. Frame depth and manifest type do not identify the primary
-  // stream reliably.
+  // Never let a subtitle, caption, audio-only, or ad sub-playlist outrank a
+  // normal video/master manifest. Within normal manifests, rank newer
+  // observations first (frame depth and manifest type do not identify the
+  // primary stream reliably). For same-timestamp snapshot entries (returned in
+  // resource load order), prefer likely master playlists and earlier entries
+  // because master.m3u8 loads before child variant playlists.
+  const leftPriority = left.priority ?? 2;
+  const rightPriority = right.priority ?? 2;
+  if (leftPriority !== rightPriority) {
+    return rightPriority - leftPriority;
+  }
   if (left.observedAt !== right.observedAt) {
     return right.observedAt - left.observedAt;
+  }
+  if (left.fromSnapshot !== right.fromSnapshot) return left.fromSnapshot ? 1 : -1;
+  if (left.fromSnapshot) {
+    if (Boolean(left.likelyMaster) !== Boolean(right.likelyMaster)) {
+      return left.likelyMaster ? -1 : 1;
+    }
+    return left.sequence - right.sequence;
   }
   return right.sequence - left.sequence;
 }
@@ -896,7 +988,17 @@ async function sendMediaDiscoveryUpdate(session, candidate) {
   let handoffTab;
   try {
     const expectedDocId = session.documentIdSupported === false ? null : session.documentId;
-    handoffTab = await revalidateMediaFetchTab(session.tab, expectedDocId);
+    if (session.injectedIdentity) {
+      const check = await callExtensionApi(chrome.scripting, "executeScript", [{
+        target: { tabId: session.tabId, frameIds: [0] },
+        func: () => location.href
+      }]);
+      const top = check.ok && check.value?.find(frame => frame.frameId === 0);
+      if (!top || top.documentId !== expectedDocId || normalizePageMediaURL(top.result) !== session.canonicalURL) {
+        return false;
+      }
+    }
+    handoffTab = await revalidateMediaFetchTab(session.tab, session.injectedIdentity ? null : expectedDocId);
   } catch (error) {
     handoffTab = null;
   }
@@ -1064,6 +1166,12 @@ function observeMediaRequest(details) {
       || (documentId ? documentId !== session.targetDocumentId : frameURL !== session.fallbackURL))) {
     return;
   }
+  const candidate = createMediaDiscoveryCandidate(details.url, {
+    frameId,
+    headers: details.requestHeaders,
+    referer: rawMediaHeaderValue(details.requestHeaders, "referer"),
+    fallbackReferer: session.fallbackReferer
+  });
   if (!documentId) {
     if (session.documentIdSupported === true) {
       // Browser supports documentId; ignore unbound background/SW requests.
@@ -1072,16 +1180,8 @@ function observeMediaRequest(details) {
     const sourceDocURL = normalizePageMediaURL(details?.documentUrl || details?.originUrl);
     if (session.documentIdSupported === null) {
       if (session.pendingUnboundRequests.length < MEDIA_DISCOVERY_MAX_CANDIDATES) {
-        const mediaURL = normalizeMediaManifestURL(details?.url);
-        if (mediaURL && mediaURL !== session.fallbackURL) {
-          session.pendingUnboundRequests.push({
-            frameId,
-            sourceDocURL,
-            url: details.url,
-            headers: details.requestHeaders,
-            referer: rawMediaHeaderValue(details.requestHeaders, "referer"),
-            observedAt: Date.now()
-          });
+        if (candidate && candidate.url !== session.fallbackURL) {
+          session.pendingUnboundRequests.push({ frameId, sourceDocURL, candidate });
         }
       }
       return;
@@ -1094,19 +1194,22 @@ function observeMediaRequest(details) {
     session.documentIdSupported = true;
     session.pendingUnboundRequests.length = 0;
     if (frameId === 0) {
-      if (session.documentId && session.documentId !== documentId) {
-        cancelMediaDiscoverySession(session);
+      if (!bindMediaDiscoveryDocument(session, documentId, frameId, requestWindowId)) {
         return;
       }
-      session.documentId ||= documentId;
-      session.contentDocumentBound = true;
-      session.documentIds.add(documentId);
     } else {
-      if (frameId === null || !session.documentId || !session.documentIds.has(session.documentId)) {
+      if (frameId === null) {
         return;
       }
       const parentDocumentId = mediaDiscoveryDocumentId(details?.parentDocumentId);
-      if (!parentDocumentId || !session.documentIds.has(parentDocumentId)) {
+      const isSelectedTarget = session.targetDocumentId && documentId === session.targetDocumentId;
+      if (!isSelectedTarget && !session.documentIds.has(parentDocumentId)) {
+        // Keep only bounded, sanitized candidates and document ancestry. A
+        // non-media request can connect two frames arriving out of order.
+        if (parentDocumentId && session.pendingDocumentRequests.length < MEDIA_DISCOVERY_MAX_CANDIDATES
+          && (candidate || !session.pendingDocumentRequests.some(item => item.documentId === documentId))) {
+          session.pendingDocumentRequests.push({ frameId, documentId, parentDocumentId, candidate });
+        }
         return;
       }
       if (!session.documentIds.has(documentId)) {
@@ -1114,6 +1217,7 @@ function observeMediaRequest(details) {
           return;
         }
         session.documentIds.add(documentId);
+        drainPendingDocumentRequests(session);
       }
     }
   }
@@ -1121,13 +1225,7 @@ function observeMediaRequest(details) {
   if (session.targetFrameId !== null && frameId !== session.targetFrameId) {
     return;
   }
-  mergeMediaDiscoveryCandidate(session, createMediaDiscoveryCandidate(details.url, {
-    frameId,
-    headers: details.requestHeaders,
-    referer: rawMediaHeaderValue(details.requestHeaders, "referer"),
-    fallbackReferer: session.fallbackReferer,
-    observedAt: Date.now()
-  }));
+  mergeMediaDiscoveryCandidate(session, candidate);
 }
 
 function normalizeMediaSnapshotURLs(value) {
@@ -1179,7 +1277,16 @@ async function requestMediaSnapshot(tabId, nonce, targetFrameId, fallbackURL) {
     return await requestSelectedMediaFrame(tabId, 0, fallbackURL, nonce) || { urls: [] };
   }
 
-  const collectedURLs = [];
+  const collectedEntries = [];
+  const seenEntries = new Set();
+  const pushEntry = (rawURL, frameId = 0, referer = null) => {
+    const url = normalizeMediaManifestURL(rawURL);
+    if (!url || seenEntries.has(url) || collectedEntries.length >= MEDIA_DISCOVERY_MAX_CANDIDATES) {
+      return;
+    }
+    seenEntries.add(url);
+    collectedEntries.push({ url, frameId, referer });
+  };
   const topResult = await callExtensionApi(chrome.tabs, "sendMessage", [
     tabId,
     { action: MEDIA_SNAPSHOT_MESSAGE_ACTION, nonce },
@@ -1189,35 +1296,79 @@ async function requestMediaSnapshot(tabId, nonce, targetFrameId, fallbackURL) {
     return await requestSelectedMediaFrame(tabId, targetFrameId, fallbackURL, nonce) || { urls: [] };
   }
   if (topResult.ok) {
-    collectedURLs.push(...normalizeMediaSnapshot(topResult.value).urls);
+    for (const url of normalizeMediaSnapshot(topResult.value).urls) {
+      pushEntry(url, 0, null);
+    }
   }
 
+  let executeScriptTopURL = null;
+  let injectedDocumentId = null;
   if (typeof chrome.scripting?.executeScript === "function") {
     try {
       const injected = await callExtensionApi(chrome.scripting, "executeScript", [{
         target: { tabId, allFrames: true },
-        func: () => {
+        args: [MEDIA_DISCOVERY_MAX_CANDIDATES],
+        func: limit => {
           const urls = [];
-          for (const el of document.querySelectorAll("video, audio, source")) {
-            const src = el.currentSrc || el.getAttribute("src") || "";
-            if (src && (src.includes(".m3u8") || src.includes(".mpd"))) {
-              urls.push(src);
+          const seen = new Set();
+          const hasManifestHint = value => {
+            const lower = value.toLowerCase();
+            return lower.includes(".m3u8") || lower.includes(".mpd") || lower.includes(".ism");
+          };
+          const addResolved = raw => {
+            if (typeof raw !== "string" || !raw) return;
+            try {
+              const resolved = new URL(raw, document.baseURI).href;
+              if (resolved.length <= 16384 && hasManifestHint(resolved) && !seen.has(resolved)) {
+                seen.add(resolved);
+                urls.push(resolved);
+              }
+            } catch {
+              // Ignore invalid URLs.
             }
-          }
+          };
           if (typeof performance?.getEntriesByType === "function") {
             for (const entry of performance.getEntriesByType("resource")) {
-              if (entry?.name && (entry.name.includes(".m3u8") || entry.name.includes(".mpd"))) {
-                urls.push(entry.name);
+              if (urls.length >= limit) break;
+              if (entry?.name) addResolved(entry.name);
+            }
+          }
+          const roots = [document];
+          const visited = new Set([document]);
+          for (let index = 0; index < roots.length && urls.length < limit; index += 1) {
+            const root = roots[index];
+            for (const el of root.querySelectorAll("video, audio, source")) {
+              if (urls.length >= limit) break;
+              addResolved(el.currentSrc || el.src || el.getAttribute("src") || "");
+            }
+            if (roots.length >= 64 || urls.length >= limit) continue;
+            for (const el of root.querySelectorAll("*")) {
+              if (roots.length >= 64) break;
+              if (el.shadowRoot && !visited.has(el.shadowRoot)) {
+                visited.add(el.shadowRoot);
+                roots.push(el.shadowRoot);
               }
             }
           }
-          return urls;
+          return { frameURL: location.href, urls };
         }
       }]);
       if (injected.ok && Array.isArray(injected.value)) {
+        const top = injected.value.find(frame => frame?.frameId === 0);
+        executeScriptTopURL = normalizePageMediaURL(top?.result?.frameURL);
+        injectedDocumentId = mediaDiscoveryDocumentId(top?.documentId);
         for (const frameResult of injected.value) {
-          if (Array.isArray(frameResult?.result)) {
-            collectedURLs.push(...normalizeMediaSnapshot(frameResult.result).urls);
+          if (!executeScriptTopURL || collectedEntries.length >= MEDIA_DISCOVERY_MAX_CANDIDATES) break;
+          const frameId = mediaDiscoveryFrameId(frameResult?.frameId);
+          if (frameId === null) continue;
+          const resultValue = frameResult?.result;
+          const frameURL = normalizePageMediaURL(resultValue?.frameURL);
+          if (!frameURL) continue;
+          const rawURLs = Array.isArray(resultValue) ? resultValue : resultValue?.urls;
+          if (Array.isArray(rawURLs)) {
+            for (const url of normalizeMediaSnapshot(rawURLs).urls) {
+              pushEntry(url, frameId, frameURL || null);
+            }
           }
         }
       }
@@ -1226,7 +1377,13 @@ async function requestMediaSnapshot(tabId, nonce, targetFrameId, fallbackURL) {
     }
   }
 
-  return normalizeMediaSnapshot(collectedURLs);
+  return {
+    urls: collectedEntries.map(entry => entry.url),
+    entries: collectedEntries,
+    executeScriptTopURL,
+    injectedDocumentId,
+    contentScriptUnavailable: !topResult.ok || !topResult.value
+  };
 }
 
 function requestMediaDocumentIdentity(tabId, windowId = null) {
@@ -1342,6 +1499,7 @@ function startMediaDiscoverySession(options = {}) {
     documentIds: new Set(),
     pendingSnapshotURLs: [],
     pendingUnboundRequests: [],
+    pendingDocumentRequests: [],
     candidates: new Map(),
     closed: false,
     invalidated: false,
@@ -1383,16 +1541,34 @@ function startMediaDiscoverySession(options = {}) {
     // binds the initiating top-frame document. A same-URL reload can
     // otherwise contribute a manifest from the wrong document. Browsers that
     // cannot provide that identity use the canonical page fallback.
-    session.targetDocumentToken = snapshot.documentToken || null;
-    session.pendingSnapshotURLs = snapshot.urls;
-    if (!session.contentDocumentBound) return;
-    for (const url of session.pendingSnapshotURLs.splice(0)) {
-      mergeMediaDiscoveryCandidate(session, createMediaDiscoveryCandidate(url, {
-        frameId: session.targetFrameId ?? 0,
-        fallbackReferer: session.fallbackReferer,
-        observedAt: session.startedAt
-      }));
+    if (snapshot.executeScriptTopURL && (snapshot.executeScriptTopURL !== session.canonicalURL
+      || (snapshot.injectedDocumentId && session.documentId && snapshot.injectedDocumentId !== session.documentId))) {
+      cancelMediaDiscoverySession(session);
+      return;
     }
+    session.targetDocumentToken = snapshot.documentToken || null;
+    session.pendingSnapshotURLs = Array.isArray(snapshot.entries) ? snapshot.entries : snapshot.urls;
+    // In browsers where content_scripts / webRequest are stripped (e.g. Safari
+    // MV3 preview) or on pre-existing tabs without an injected content script,
+    // an executeScript frame-0 URL match binds the initiating document so
+    // snapshot discovery can still promote manifests safely.
+    if (snapshot.contentScriptUnavailable
+      && snapshot.executeScriptTopURL
+      && snapshot.executeScriptTopURL === session.canonicalURL) {
+      if (snapshot.injectedDocumentId) {
+        session.injectedIdentity = true;
+        session.documentIdSupported = true;
+        session.pendingUnboundRequests.length = 0;
+        bindMediaDiscoveryDocument(session, snapshot.injectedDocumentId, 0, session.windowId);
+      } else if (!session.contentDocumentBound && !chrome.webRequest?.onBeforeSendHeaders) {
+        bindMediaDiscoveryTabFallback(session, 0, session.windowId);
+      } else if (session.contentDocumentBound) {
+        drainPendingSnapshotEntries(session);
+      }
+      return;
+    }
+    if (!session.contentDocumentBound) return;
+    drainPendingSnapshotEntries(session);
   }).catch(() => {
     // A restricted page or an unavailable content script only removes the
     // snapshot source. The bounded webRequest session and page fallback remain
@@ -1497,8 +1673,19 @@ function cancelMediaDiscoveryOnActivation(activeInfo) {
 
 if (chrome.tabs?.onUpdated?.addListener) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-    if (changeInfo?.status === "loading" || typeof changeInfo?.url === "string") {
+    const session = activeMediaDiscoverySessions.get(mediaDiscoveryTabId(tabId));
+    if (!session || session.closed) {
+      return;
+    }
+    if (changeInfo?.status === "loading") {
       cancelMediaDiscoveryForTab(tabId);
+      return;
+    }
+    if (typeof changeInfo?.url === "string") {
+      const updatedCanonical = normalizePageMediaURL(changeInfo.url);
+      if (updatedCanonical !== session.canonicalURL) {
+        cancelMediaDiscoveryForTab(tabId);
+      }
     }
   });
 }
@@ -2469,6 +2656,19 @@ async function runLaunchSession(session) {
           "Update the Firelink desktop app to use browser integration."
         )
       );
+    } else if (launchFailed && launchError?.serverReached && launchError?.status === 503) {
+      // Firelink opened and responded with HTTP 503 while still starting up or
+      // awaiting user setup (e.g. keychain prompt). Do not misclassify this as
+      // a protocol-launch failure or activate the 60-second launch cooldown.
+      storeLaunchState(0, 0);
+      notify(
+        backgroundText("notifications", "startingTitle", "Firelink Is Starting"),
+        backgroundText(
+          "notifications",
+          "startingMessage",
+          "Firelink opened but is still initializing. Finish startup in Firelink, then try again."
+        )
+      );
     } else if (launchFailed) {
       const timeoutCount = (cachedSettings.launchTimeoutCount || 0) + 1;
       const cooldownUntil = timeoutCount >= LAUNCH_TIMEOUTS_BEFORE_COOLDOWN
@@ -2602,6 +2802,17 @@ async function resolveCookieStoreId(options = {}) {
     const result = await callExtensionApi(chrome.cookies, "getAllCookieStores");
     if (!result.ok || !Array.isArray(result.value)) {
       return null;
+    }
+    if (Number.isSafeInteger(options.tabId) && options.tabId >= 0) {
+      const matchedStores = result.value.filter(store =>
+        typeof store?.id === "string"
+        && store.id
+        && Array.isArray(store.tabIds)
+        && store.tabIds.includes(options.tabId)
+      );
+      if (result.value.some(store => Array.isArray(store?.tabIds))) {
+        return matchedStores.length === 1 && matchedStores[0].incognito !== false ? matchedStores[0].id : null;
+      }
     }
     const incognitoStores = result.value.filter(store =>
       store?.incognito && typeof store.id === "string" && store.id
@@ -3743,14 +3954,14 @@ function releaseMediaDiscoveryKeepAlive(port) {
   }
 }
 
-async function revalidateMediaFetchTab(tab, expectedDocumentId = null) {
+async function revalidateMediaFetchTab(tab, expectedDocumentId = null, allowLocal = false) {
   const tabId = mediaDiscoveryTabId(tab?.id);
   if (tabId === null) {
     return tab;
   }
 
   const originalURL = normalizePageMediaURL(tab?.url);
-  if (!originalURL) {
+  if (!originalURL && !(allowLocal && typeof tab?.url === "string" && tab.url)) {
     return null;
   }
 
@@ -3764,7 +3975,9 @@ async function revalidateMediaFetchTab(tab, expectedDocumentId = null) {
   }
 
   if (mediaDiscoveryTabId(currentTab.id) !== tabId
-    || normalizePageMediaURL(currentTab.url) !== originalURL) {
+    || (originalURL ? normalizePageMediaURL(currentTab.url) !== originalURL : currentTab.url !== tab.url)
+    || (typeof tab.incognito === "boolean" && currentTab.incognito !== tab.incognito)
+    || (tab.cookieStoreId && currentTab.cookieStoreId !== tab.cookieStoreId)) {
     return null;
   }
   // The discovery action is scoped to the active tab. Recheck the browser's
@@ -3883,8 +4096,11 @@ async function performMediaFetchForTab(tab, options = {}) {
   try {
     // The initial page handoff is intentionally not gated on the eventual
     // document identity. Discovery will bind and revalidate that identity
-    // before sending a discovered manifest update.
-    handoffTab = await revalidateMediaFetchTab(tab, null);
+    // before sending a discovered manifest update. When the user explicitly
+    // right-clicked an HTTP(S) media link on a non-HTTP(S) tab (e.g. file://
+    // or Firefox Reader View), allow the direct link handoff without requiring
+    // an HTTP(S) tab URL.
+    handoffTab = await revalidateMediaFetchTab(tab, null, options.preferSrcUrl === true);
   } catch (error) {
     handoffTab = null;
   }
@@ -4107,6 +4323,7 @@ async function captureAutomaticTorrent(request, sender) {
     accepted = await sendToFirelink([url], referer, {
       allowProtocolFallback: true,
       captureMode: "automatic",
+      tabId: sender?.tab?.id,
       cookieStoreId: sender?.tab?.cookieStoreId,
       incognito: sender?.tab?.incognito === true,
       notifyOnFailure: false,
@@ -4429,21 +4646,33 @@ chrome.contextMenus?.onClicked?.addListener((info, tab) => {
 
   if (info.menuItemId === "fetch-media-with-firelink") {
     const isMediaElement = info.mediaType === "video" || info.mediaType === "audio";
-    const rawSelectedSource = isMediaElement ? info.srcUrl : info.linkUrl || info.srcUrl;
+    const directSrcMedia = isMediaElement ? normalizePageMediaURL(info.srcUrl) : null;
+    const directLinkMedia = normalizePageMediaURL(info.linkUrl);
+    const rawSelectedSource = isMediaElement
+      ? (directSrcMedia || directLinkMedia || info.srcUrl)
+      : (info.linkUrl || info.srcUrl);
     const directMediaSource = normalizePageMediaURL(rawSelectedSource);
     const frameFallbackSource = !directMediaSource && contextMenuFrameId(info) > 0
       ? normalizePageMediaURL(info.frameUrl)
       : null;
     const selectedSource = directMediaSource || frameFallbackSource || rawSelectedSource;
+    const parentPage = normalizePageMediaURL(tab?.url) || normalizePageMediaURL(info.pageUrl);
+    const parent = parentPage && new URL(parentPage);
+    if (parent && frameFallbackSource && parent.origin !== new URL(frameFallbackSource).origin) {
+      parent.search = "";
+    }
+    const parentPageReferer = parent?.href;
     void fetchMediaForTab(tab, {
       // Browser context-menu data can contain both values when a media
-      // element is nested in a link. In video/audio contexts the selected
-      // element's source is the user's media intent; a blob source still
-      // falls back to frame/page discovery. Only treat an HTTP(S) target as a
-      // direct source; non-HTTP(S) links (e.g. javascript:, magnet:) and
-      // iframe fallback URLs for blob: <video> elements must run discovery.
+      // element is nested in a link. In video/audio contexts prefer an HTTP(S)
+      // element source, fall back to an HTTP(S) enclosing link (e.g. video
+      // previews with blob: src wrapped in <a href>), and otherwise run
+      // frame/page discovery. For embedded iframe fallback, preserve the
+      // embedding parent page as Referer so domain-restricted embeds succeed.
       srcUrl: selectedSource,
-      sourceReferer: directMediaSource ? contextMenuReferer(info, tab) : frameFallbackSource,
+      sourceReferer: directMediaSource
+        ? contextMenuReferer(info, tab)
+        : (frameFallbackSource ? (parentPageReferer || frameFallbackSource) : null),
       targetFrameId: frameFallbackSource ? contextMenuFrameId(info) : null,
       preferSrcUrl: Boolean(directMediaSource),
       notifyOnSuccess: true
