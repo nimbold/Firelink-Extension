@@ -20,7 +20,7 @@ Captured links open Firelink's Add window first. You can review them before star
 
 ## Status
 
-Firelink Companion `2.2.8` is paired with [Firelink `1.6.1`](https://github.com/nimbold/Firelink/releases/tag/v1.6.1).
+Firelink Companion `2.2.9` is paired with [Firelink `1.6.2`](https://github.com/nimbold/Firelink/releases/tag/v1.6.2).
 
 Use the [latest Companion release](https://github.com/nimbold/Firelink-Extension/releases/latest) with the [latest Firelink release](https://github.com/nimbold/Firelink/releases/latest).
 

@@ -2,6 +2,24 @@
 
 All notable changes to Firelink Companion will be documented in this file.
 
+## [2.2.9] - 2026-12-20
+
+This patch release strengthens media discovery across embedded frames and shadow DOM pages, keeps private browsing cookies isolated to the initiating tab, and clarifies startup retry notices.
+
+### Improvements
+
+- Detect media streams inside open shadow DOM trees, rank discovered streams more consistently, and preserve balanced punctuation (such as parentheses) in selected URLs.
+- Show a clearer, localized retry notice when Firelink is still starting up instead of treating a slow launch as a failure.
+
+### Fixes
+
+- Keep late embedded-frame media discovery tied to the originating tab and frame, and drop sensitive headers before buffering observations.
+- Recheck the active tab, document identity, and private browsing cookie store before handing off downloads or media so private and normal sessions stay isolated.
+
+### Compatibility
+
+- Pair Companion `2.2.9` with [Firelink `1.6.2`](https://github.com/nimbold/Firelink/releases/tag/v1.6.2) from the [Firelink repository](https://github.com/nimbold/Firelink).
+
 ## [2.2.8] - 2026-12-15
 
 This patch release adds a macOS Safari preview requested by the Reddit community, improves Google Drive download handoffs, and keeps media and frame handoffs reliably tied to their source tab.
