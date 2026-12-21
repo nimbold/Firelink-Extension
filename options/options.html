@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Firelink — Capture rules</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main class="page">
+    <header class="page-header">
+      <div class="brand">
+        <img src="../icons/icon-48.png" alt="" class="logo">
+        <div class="brand-copy">
+          <h1 id="options-title">Capture rules</h1>
+          <p class="subtitle" id="options-subtitle">Choose which downloads Firelink captures automatically.</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span class="save-status" id="save-status" role="status" aria-live="polite" aria-atomic="true"></span>
+        <button class="secondary-btn" id="reset-rules-btn" type="button">Reset to defaults</button>
+      </div>
+    </header>
+
+    <div class="notice-banner" id="global-capture-notice" hidden>
+      <span id="global-capture-notice-text">Automatic download capture is currently off. Turn on "Capture downloads" in the Firelink popup for these rules to take effect.</span>
+    </div>
+
+    <section class="card" aria-labelledby="mode-heading">
+      <h2 class="section-title" id="mode-heading">Capture mode</h2>
+      <div class="mode-grid" role="radiogroup" aria-labelledby="mode-heading">
+        <label class="mode-option" id="mode-all-option" for="mode-all">
+          <input type="radio" name="capture-mode" id="mode-all" value="all" checked>
+          <span class="mode-copy">
+            <span class="mode-title" id="mode-all-title">Capture all downloads</span>
+            <span class="mode-desc" id="mode-all-desc">Firelink handles every browser download except disabled sites.</span>
+          </span>
+        </label>
+        <label class="mode-option" id="mode-rules-option" for="mode-rules">
+          <input type="radio" name="capture-mode" id="mode-rules" value="rules">
+          <span class="mode-copy">
+            <span class="mode-title" id="mode-rules-title">Only capture matching downloads</span>
+            <span class="mode-desc" id="mode-rules-desc">Firelink handles downloads matching any rule below. Everything else stays in your browser.</span>
+          </span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card rules-card" id="rules-section" aria-labelledby="criteria-heading" hidden>
+      <div class="section-header">
+        <h2 class="section-title" id="criteria-heading">Match any of these rules</h2>
+        <p class="section-desc" id="criteria-desc">A download is sent to Firelink if it matches at least one enabled rule below.</p>
+      </div>
+
+      <div class="warning-banner" id="empty-rules-warning" hidden>
+        <span id="empty-rules-warning-text">Add at least one rule below. Until then, automatic capture will let your browser handle downloads.</span>
+      </div>
+
+      <div class="rule-block">
+        <div class="rule-row">
+          <div class="rule-copy">
+            <label class="rule-label" id="min-size-label" for="min-size-toggle">Minimum file size</label>
+            <p class="rule-hint" id="min-size-hint">Downloads with an unknown file size do not match this rule.</p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="min-size-toggle" aria-labelledby="min-size-label">
+            <span class="slider round"></span>
+          </label>
+        </div>
+        <div class="size-controls" id="min-size-controls">
+          <input type="number" id="min-size-value" min="0.01" max="1048576" step="any" inputmode="decimal" aria-labelledby="min-size-label">
+          <select id="min-size-unit" aria-label="Unit">
+            <option value="KB">KB</option>
+            <option value="MB">MB</option>
+            <option value="GB">GB</option>
+          </select>
+        </div>
+        <p class="field-feedback" id="min-size-feedback" role="status" aria-live="polite" hidden></p>
+      </div>
+
+      <div class="rule-block">
+        <div class="rule-copy">
+          <label class="rule-label" id="extensions-label" for="extensions-input">File extensions</label>
+          <p class="rule-hint" id="extensions-hint">Matches file extensions like dmg, zip, or tar.gz (case-insensitive). Separate multiple entries with commas or spaces.</p>
+        </div>
+        <form class="token-form" id="extensions-form">
+          <input type="text" id="extensions-input" placeholder="dmg, iso, tar.gz" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button class="primary-btn" id="add-extension-btn" type="submit">Add</button>
+        </form>
+        <p class="field-feedback" id="extensions-feedback" role="status" aria-live="polite" hidden></p>
+        <div class="chip-list" id="extensions-list"></div>
+      </div>
+
+      <div class="rule-block">
+        <div class="rule-copy">
+          <label class="rule-label" id="domains-label" for="domains-input">Source domains</label>
+          <p class="rule-hint" id="domains-hint">Matches the domain and its subdomains on the page or download URL (for example, blender.org matches download.blender.org).</p>
+        </div>
+        <form class="token-form" id="domains-form">
+          <input type="text" id="domains-input" placeholder="blender.org, github.com" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button class="primary-btn" id="add-domain-btn" type="submit">Add</button>
+        </form>
+        <p class="field-feedback" id="domains-feedback" role="status" aria-live="polite" hidden></p>
+        <div class="chip-list" id="domains-list"></div>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="disabled-sites-heading">
+      <div class="section-header">
+        <h2 class="section-title" id="disabled-sites-heading">Disabled sites</h2>
+        <p class="section-desc" id="disabled-sites-desc">Sites disabled from the popup always stay in your browser, even when a download matches a rule above.</p>
+      </div>
+      <div class="chip-list" id="disabled-sites-list"></div>
+    </section>
+
+    <p class="footer-note" id="manual-note">Right-click actions (Download with Firelink, Fetch media) always work regardless of automatic capture rules.</p>
+  </main>
+
+  <script src="../popup/locales.js"></script>
+  <script src="../capture-rules.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

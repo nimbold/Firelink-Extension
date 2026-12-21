@@ -378,6 +378,40 @@ h2 {
   transform: rotate(180deg);
 }
 
+.action-row {
+  appearance: none;
+  width: 100%;
+  cursor: pointer;
+  color: inherit;
+  font-family: inherit;
+  text-align: start;
+}
+
+.action-row:focus-visible {
+  outline: 2px solid rgba(255, 122, 26, 0.45);
+  outline-offset: 2px;
+}
+
+.action-row-chevron {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: var(--text-secondary);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.2s ease, stroke 0.2s ease;
+}
+
+.action-row:hover .action-row-chevron {
+  stroke: var(--text-primary);
+}
+
+:root[dir="rtl"] .action-row-chevron {
+  transform: rotate(180deg);
+}
+
 .media-action {
   appearance: none;
   width: 100%;

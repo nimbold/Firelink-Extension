@@ -5,16 +5,30 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const popupI18n = require("../popup/locales.js");
+const captureRulesApi = require("../capture-rules.js");
 const popupSource = fs.readFileSync(path.join(__dirname, "..", "popup", "popup.js"), "utf8");
 
-function createPopupFixture({ activeTabs = [{ id: 42, url: "https://example.com/watch" }] } = {}) {
+function createPopupFixture({
+  activeTabs = [{ id: 42, url: "https://example.com/watch" }],
+  storage = {},
+  manifest = null
+} = {}) {
   const elements = new Map();
   const messages = [];
   const messageCallbacks = [];
   const timers = [];
+  let optionsOpened = 0;
   let domReady;
   const runtime = {
     lastError: null,
+    getManifest: manifest ? () => manifest : undefined,
+    openOptionsPage(callback) {
+      optionsOpened += 1;
+      callback?.();
+    },
+    getURL(relativePath) {
+      return `chrome-extension://test/${relativePath}`;
+    },
     sendMessage(message, callback) {
       messages.push(message);
       messageCallbacks.push(callback);
@@ -42,9 +56,11 @@ function createPopupFixture({ activeTabs = [{ id: 42, url: "https://example.com/
 
   const ids = [
     "global-toggle", "site-toggle", "site-setting-row", "current-hostname",
-    "settings-toggle", "settings-panel", "language-label", "theme-label",
-    "language-select", "theme-select", "connection-status", "extension-token",
-    "save-token-btn", "pairing-section", "pairing-content", "pairing-toggle-btn",
+    "capture-downloads-row", "capture-rules-btn", "capture-rules-label",
+    "capture-rules-summary", "settings-toggle", "settings-panel",
+    "language-label", "theme-label", "language-select", "theme-select",
+    "connection-status", "extension-token", "save-token-btn",
+    "pairing-section", "pairing-content", "pairing-toggle-btn",
     "pairing-desc", "fetch-media-btn", "media-status", "fetch-media-label",
     "capture-downloads-label", "disable-on-site-label", "pairing-label"
   ];
@@ -70,6 +86,7 @@ function createPopupFixture({ activeTabs = [{ id: 42, url: "https://example.com/
       }
     },
     FirelinkPopupI18n: popupI18n,
+    FirelinkCaptureRules: captureRulesApi,
     FirelinkProtocol: { signedFetch: async () => ({ ok: true }) },
     chrome: {
       runtime,
@@ -81,7 +98,7 @@ function createPopupFixture({ activeTabs = [{ id: 42, url: "https://example.com/
       storage: {
         local: {
           get(_keys, callback) {
-            callback({ globalCapture: false, siteToggles: {}, extensionToken: "" });
+            callback({ globalCapture: false, siteToggles: {}, extensionToken: "", ...storage });
           },
           set(_value, callback) { callback?.(); }
         },
@@ -107,6 +124,7 @@ function createPopupFixture({ activeTabs = [{ id: 42, url: "https://example.com/
     messageCallbacks,
     timers,
     runtime,
+    getOptionsOpened: () => optionsOpened,
     ready: new Promise(resolve => setImmediate(resolve))
   };
 }
@@ -161,6 +179,11 @@ test("keeps every popup catalog structurally identical", () => {
       Object.keys(popupI18n.catalogs[locale].notifications).sort(),
       Object.keys(popupI18n.catalogs.en.notifications).sort(),
       `${locale} notification labels`
+    );
+    assert.deepEqual(
+      Object.keys(popupI18n.catalogs[locale].options).sort(),
+      Object.keys(popupI18n.catalogs.en.options).sort(),
+      `${locale} options labels`
     );
   }
 });
@@ -296,9 +319,11 @@ test("persists the first site exclusion when storage has no siteToggles key", as
   });
   const ids = [
     "global-toggle", "site-toggle", "site-setting-row", "current-hostname",
-    "settings-toggle", "settings-panel", "language-label", "theme-label",
-    "language-select", "theme-select", "connection-status", "extension-token",
-    "save-token-btn", "pairing-section", "pairing-content", "pairing-toggle-btn",
+    "capture-downloads-row", "capture-rules-btn", "capture-rules-label",
+    "capture-rules-summary", "settings-toggle", "settings-panel",
+    "language-label", "theme-label", "language-select", "theme-select",
+    "connection-status", "extension-token", "save-token-btn",
+    "pairing-section", "pairing-content", "pairing-toggle-btn",
     "pairing-desc", "fetch-media-btn", "media-status", "fetch-media-label",
     "capture-downloads-label", "disable-on-site-label", "pairing-label"
   ];
@@ -387,9 +412,11 @@ test("serializes pairing-token saves so the latest value wins", async () => {
   });
   const ids = [
     "global-toggle", "site-toggle", "site-setting-row", "current-hostname",
-    "settings-toggle", "settings-panel", "language-label", "theme-label",
-    "language-select", "theme-select", "connection-status", "extension-token",
-    "save-token-btn", "pairing-section", "pairing-content", "pairing-toggle-btn",
+    "capture-downloads-row", "capture-rules-btn", "capture-rules-label",
+    "capture-rules-summary", "settings-toggle", "settings-panel",
+    "language-label", "theme-label", "language-select", "theme-select",
+    "connection-status", "extension-token", "save-token-btn",
+    "pairing-section", "pairing-content", "pairing-toggle-btn",
     "pairing-desc", "fetch-media-btn", "media-status", "fetch-media-label",
     "capture-downloads-label", "disable-on-site-label", "pairing-label"
   ];
@@ -487,9 +514,11 @@ test("rolls back optimistic settings when browser storage rejects", async () => 
   });
   const ids = [
     "global-toggle", "site-toggle", "site-setting-row", "current-hostname",
-    "settings-toggle", "settings-panel", "language-label", "theme-label",
-    "language-select", "theme-select", "connection-status", "extension-token",
-    "save-token-btn", "pairing-section", "pairing-content", "pairing-toggle-btn",
+    "capture-downloads-row", "capture-rules-btn", "capture-rules-label",
+    "capture-rules-summary", "settings-toggle", "settings-panel",
+    "language-label", "theme-label", "language-select", "theme-select",
+    "connection-status", "extension-token", "save-token-btn",
+    "pairing-section", "pairing-content", "pairing-toggle-btn",
     "pairing-desc", "fetch-media-btn", "media-status", "fetch-media-label",
     "capture-downloads-label", "disable-on-site-label", "pairing-label"
   ];
@@ -557,4 +586,34 @@ test("rolls back optimistic settings when browser storage rejects", async () => 
   assert.equal(globalToggle.checked, false);
   assert.equal(languageSelect.value, "system");
   assert.equal(themeSelect.value, "system");
+});
+
+test("popup summarizes capture rules, opens options page, and hides row without downloads permission", async () => {
+  const filteredFixture = createPopupFixture({
+    storage: {
+      captureRules: {
+        mode: "rules",
+        minFileSizeEnabled: true,
+        minFileSizeValue: 500,
+        minFileSizeUnit: "MB",
+        extensions: ["dmg", "iso"],
+        domains: ["blender.org"]
+      }
+    }
+  });
+  await filteredFixture.ready;
+
+  assert.equal(
+    filteredFixture.elements.get("capture-rules-summary").textContent,
+    "≥ 500 MB · 2 ext · 1 domain"
+  );
+  filteredFixture.elements.get("capture-rules-btn").listeners.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(filteredFixture.getOptionsOpened(), 1);
+
+  const safariFixture = createPopupFixture({
+    manifest: { permissions: ["contextMenus", "storage", "alarms", "activeTab", "scripting"] }
+  });
+  await safariFixture.ready;
+  assert.equal(safariFixture.elements.get("capture-rules-btn").hidden, true);
 });

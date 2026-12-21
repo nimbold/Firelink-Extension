@@ -29,6 +29,7 @@ test("rebuilds only the selected browser packages and removes stale Safari files
     assert.deepEqual(manifest.host_permissions, ["http://127.0.0.1/*"]);
     assert.equal(manifest.content_scripts, undefined);
     assert.equal(manifest.background.persistent, false);
+    assert.equal(manifest.options_ui, undefined);
     assert.deepEqual(manifest.permissions, ["contextMenus", "storage", "alarms", "activeTab", "scripting"]);
     assert.equal(fs.existsSync(path.join(safari, "content.js")), true);
   } finally {
@@ -48,6 +49,7 @@ test("builds an installable Safari ZIP with the manifest at the archive root", {
     assert.ok(entries.includes("content.js"));
     const manifest = JSON.parse(execFileSync("unzip", ["-p", zip, "manifest.json"], { encoding: "utf8" }));
     assert.equal(manifest.background.persistent, false);
+    assert.equal(manifest.options_ui, undefined);
     assert.deepEqual(manifest.permissions, ["contextMenus", "storage", "alarms", "activeTab", "scripting"]);
     assert.deepEqual(manifest.host_permissions, ["http://127.0.0.1/*"]);
   } finally {
@@ -105,11 +107,19 @@ test("packages Firefox and Chromium load-unpacked directories", () => {
     );
 
     assert.deepEqual(firefoxManifest.background, {
-      scripts: ["protocol.js", "popup/locales.js", "background.js"]
+      scripts: ["protocol.js", "popup/locales.js", "capture-rules.js", "background.js"]
+    });
+    assert.deepEqual(firefoxManifest.options_ui, {
+      page: "options/options.html",
+      open_in_tab: true
     });
     assert.equal(firefoxManifest.browser_specific_settings.gecko.id, "firelink@nimbold.github.io");
     assert.deepEqual(chromiumManifest.background, {
       service_worker: "chromium-service-worker.js"
+    });
+    assert.deepEqual(chromiumManifest.options_ui, {
+      page: "options/options.html",
+      open_in_tab: true
     });
     assert.ok(firefoxManifest.permissions.includes("webRequest"));
     assert.ok(chromiumManifest.permissions.includes("webRequest"));
@@ -120,8 +130,12 @@ test("packages Firefox and Chromium load-unpacked directories", () => {
     assert.equal(chromiumManifest.description, "__MSG_extensionDescription__");
     assert.equal(
       fs.readFileSync(path.join(outputRoot, "chromium", "chromium-service-worker.js"), "utf8").trim(),
-      'importScripts("protocol.js", "popup/locales.js", "background.js");'
+      'importScripts("protocol.js", "popup/locales.js", "capture-rules.js", "background.js");'
     );
+    assert.ok(fs.existsSync(path.join(outputRoot, "firefox", "capture-rules.js")));
+    assert.ok(fs.existsSync(path.join(outputRoot, "chromium", "capture-rules.js")));
+    assert.ok(fs.existsSync(path.join(outputRoot, "firefox", "options", "options.html")));
+    assert.ok(fs.existsSync(path.join(outputRoot, "chromium", "options", "options.html")));
     assert.ok(fs.existsSync(path.join(outputRoot, "firefox", "popup", "locales.js")));
     assert.ok(fs.existsSync(path.join(outputRoot, "chromium", "popup", "locales.js")));
 

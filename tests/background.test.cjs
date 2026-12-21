@@ -12,6 +12,10 @@ const localesSource = fs.readFileSync(
   path.join(__dirname, "..", "popup", "locales.js"),
   "utf8"
 );
+const captureRulesSource = fs.readFileSync(
+  path.join(__dirname, "..", "capture-rules.js"),
+  "utf8"
+);
 
 function createBackgroundContext(signedFetch, options = {}) {
   const createdTabs = [];
@@ -497,6 +501,7 @@ function createBackgroundContext(signedFetch, options = {}) {
     Date: options.Date || Date
   });
   vm.runInContext(localesSource, context);
+  vm.runInContext(captureRulesSource, context);
   vm.runInContext(backgroundSource, context);
   return {
     context,
@@ -6689,4 +6694,289 @@ test("script-only snapshots revalidate the top document across same-URL reloads"
     await result.discoveryDone;
     assert.equal(payloads.length, expectedCount);
   }
+});
+
+test("selective capture rules skip non-matching downloads without pausing when metadata is known", async () => {
+  const payloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  }, {
+    settings: {
+      captureRules: {
+        mode: "rules",
+        minFileSizeEnabled: true,
+        minFileSizeValue: 500,
+        minFileSizeUnit: "MB",
+        extensions: ["dmg"],
+        domains: ["blender.org"]
+      }
+    }
+  });
+
+  await fixture.listeners.downloadCreated({
+    id: 501,
+    url: "https://example.com/notes.txt",
+    finalUrl: "https://example.com/notes.txt",
+    referrer: "https://example.com/",
+    filename: "notes.txt",
+    totalBytes: 4096,
+    state: "in_progress"
+  });
+
+  assert.equal(payloads.length, 0);
+  assert.deepEqual(fixture.downloadActions, []);
+});
+
+test("selective capture rules settle filename and totalBytes, capturing matches and resuming non-matches", async () => {
+  const payloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  }, {
+    settings: {
+      captureRules: {
+        mode: "rules",
+        minFileSizeEnabled: true,
+        minFileSizeValue: 500,
+        minFileSizeUnit: "MB",
+        extensions: ["dmg"],
+        domains: ["blender.org"]
+      }
+    }
+  });
+
+  // Case 1: Late Content-Disposition filename resolves to .txt and small size -> resume in browser
+  const nonMatchPromise = fixture.listeners.downloadCreated({
+    id: 502,
+    url: "https://cdn.example/download?id=1",
+    referrer: "https://example.com/",
+    filename: "",
+    totalBytes: -1,
+    state: "in_progress"
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  fixture.listeners.downloadChanged({
+    id: 502,
+    filename: { current: "/tmp/readme.txt" },
+    finalUrl: { current: "https://cdn.example/readme.txt" },
+    totalBytes: { current: 2048 }
+  });
+  await nonMatchPromise;
+
+  assert.equal(payloads.length, 0);
+  assert.ok(fixture.downloadActions.some(([action, id]) => action === "pause" && id === 502));
+  assert.ok(fixture.downloadActions.some(([action, id]) => action === "resume" && id === 502));
+
+  // Case 2: Late Content-Disposition filename resolves to .dmg -> captured by Firelink
+  const matchExtPromise = fixture.listeners.downloadCreated({
+    id: 503,
+    url: "https://cdn.example/download?id=2",
+    referrer: "https://example.com/",
+    filename: "",
+    totalBytes: 20 * 1024 * 1024,
+    state: "in_progress"
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  fixture.listeners.downloadChanged({
+    id: 503,
+    filename: { current: "/tmp/Firelink.dmg" }
+  });
+  await matchExtPromise;
+
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].filename, "Firelink.dmg");
+
+  // Case 3: Referrer matches blender.org even when file is served from a mirror CDN
+  await fixture.listeners.downloadCreated({
+    id: 504,
+    url: "https://mirrors.ocf.berkeley.edu/blender/blender.zip",
+    finalUrl: "https://mirrors.ocf.berkeley.edu/blender/blender.zip",
+    referrer: "https://www.blender.org/download/",
+    filename: "blender.zip",
+    totalBytes: 10 * 1024 * 1024,
+    state: "in_progress"
+  });
+  assert.equal(payloads.length, 2);
+
+  // Case 4: Large file >= 500 MB arrives via totalBytes
+  await fixture.listeners.downloadCreated({
+    id: 505,
+    url: "https://mirror.example/big.iso",
+    finalUrl: "https://mirror.example/big.iso",
+    referrer: "https://mirror.example/",
+    filename: "big.iso",
+    totalBytes: 600 * 1024 * 1024,
+    state: "in_progress"
+  });
+  assert.equal(payloads.length, 3);
+});
+
+test("disable-on-site overrides matching capture rules while manual context menu bypasses rules", async () => {
+  const payloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  }, {
+    settings: {
+      siteToggles: { "www.blender.org": true },
+      captureRules: {
+        mode: "rules",
+        minFileSizeEnabled: true,
+        minFileSizeValue: 500,
+        minFileSizeUnit: "MB",
+        extensions: ["dmg"],
+        domains: ["blender.org"]
+      }
+    }
+  });
+
+  // Disabled site must NOT capture even though domain, extension, and size all match
+  await fixture.listeners.downloadCreated({
+    id: 506,
+    url: "https://download.blender.org/blender.dmg",
+    finalUrl: "https://download.blender.org/blender.dmg",
+    referrer: "https://www.blender.org/download/",
+    filename: "blender.dmg",
+    totalBytes: 700 * 1024 * 1024,
+    state: "in_progress"
+  });
+  assert.equal(payloads.length, 0);
+  assert.deepEqual(fixture.downloadActions, []);
+
+  // Manual context menu bypasses rules even for small unmatched file
+  fixture.listeners.contextMenu({
+    menuItemId: "download-with-firelink",
+    linkUrl: "https://example.com/small.txt",
+    pageUrl: "https://example.com/"
+  }, { id: 7, url: "https://example.com/" });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(payloads.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(payloads[0].urls)), ["https://example.com/small.txt"]);
+});
+
+test("unknown file size stays in browser under size-only rule and torrent/magnet clicks follow rules", async () => {
+  const payloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  }, {
+    settings: {
+      captureRules: {
+        mode: "rules",
+        minFileSizeEnabled: true,
+        minFileSizeValue: 500,
+        minFileSizeUnit: "MB",
+        extensions: [],
+        domains: ["blender.org"]
+      }
+    }
+  });
+
+  // Unknown totalBytes (-1) with usable filename does not match size-only rule -> resumed in browser
+  await fixture.listeners.downloadCreated({
+    id: 507,
+    url: "https://example.com/chunked.bin",
+    finalUrl: "https://example.com/chunked.bin",
+    referrer: "https://example.com/",
+    filename: "chunked.bin",
+    totalBytes: -1,
+    fileSize: -1,
+    state: "in_progress"
+  });
+  assert.equal(payloads.length, 0);
+  assert.ok(fixture.downloadActions.some(([action, id]) => action === "resume" && id === 507));
+
+  // Unmatched .torrent click is not intercepted
+  const unmatchedTorrent = await new Promise(resolve => {
+    fixture.listeners.message(
+      {
+        action: "captureAutomaticTorrent",
+        url: "https://tracker.example/ubuntu.torrent",
+        filename: "ubuntu.torrent"
+      },
+      { tab: { id: 10, url: "https://tracker.example/" } },
+      resolve
+    );
+  });
+  assert.equal(unmatchedTorrent.intercepted, false);
+
+  // Matching domain .torrent click IS intercepted
+  const matchedTorrent = await new Promise(resolve => {
+    fixture.listeners.message(
+      {
+        action: "captureAutomaticTorrent",
+        url: "https://download.blender.org/blender.torrent",
+        filename: "blender.torrent"
+      },
+      { tab: { id: 10, url: "https://www.blender.org/download/" } },
+      resolve
+    );
+  });
+  assert.equal(matchedTorrent.intercepted, true);
+  assert.equal(payloads.length, 1);
+
+  // Unmatched magnet click falls back to browser tab handler instead of Firelink
+  const unmatchedMagnet = await new Promise(resolve => {
+    fixture.listeners.message(
+      {
+        action: "captureAutomaticMagnet",
+        url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+      },
+      { tab: { id: 10, url: "https://tracker.example/" } },
+      resolve
+    );
+  });
+  assert.equal(unmatchedMagnet.fallback, true);
+  assert.equal(payloads.length, 1);
+});
+
+test("changing captureRules mid-capture updates policy and resumes instead of handing off", async () => {
+  const payloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, request) => {
+    payloads.push(request.payload);
+    return { ok: true };
+  }, {
+    settings: {
+      captureRules: {
+        mode: "rules",
+        extensions: ["dmg"],
+        domains: []
+      }
+    }
+  });
+
+  const capturePromise = fixture.listeners.downloadCreated({
+    id: 508,
+    url: "https://cdn.example/download?id=9",
+    referrer: "https://example.com/",
+    filename: "",
+    totalBytes: 10 * 1024 * 1024,
+    state: "in_progress"
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  // User removes .dmg rule while filename is still settling
+  fixture.listeners.storageChanged({
+    captureRules: {
+      newValue: {
+        mode: "rules",
+        minFileSizeEnabled: false,
+        minFileSizeValue: 500,
+        minFileSizeUnit: "MB",
+        extensions: ["iso"],
+        domains: []
+      }
+    }
+  }, "local");
+
+  fixture.listeners.downloadChanged({
+    id: 508,
+    filename: { current: "/tmp/app.dmg" }
+  });
+  await capturePromise;
+
+  assert.equal(payloads.length, 0);
+  assert.ok(fixture.downloadActions.some(([action, id]) => action === "resume" && id === 508));
 });

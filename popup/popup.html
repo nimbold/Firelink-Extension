@@ -68,6 +68,16 @@
       </label>
     </div>
 
+    <button class="setting-row action-row" id="capture-rules-btn" type="button">
+      <span class="setting-info">
+        <span class="setting-title" id="capture-rules-label">Capture rules</span>
+        <span class="setting-desc" id="capture-rules-summary">All downloads</span>
+      </span>
+      <svg class="action-row-chevron" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="m9 6 6 6-6 6"></path>
+      </svg>
+    </button>
+
     <div class="setting-row pairing-row" id="pairing-section">
       <button class="pairing-header" id="pairing-toggle-btn" type="button" aria-expanded="false" aria-controls="pairing-content">
         <span class="pairing-header-copy">
@@ -88,6 +98,7 @@
 
   </div>
   <script src="../protocol.js"></script>
+  <script src="../capture-rules.js"></script>
   <script src="locales.js"></script>
   <script src="popup.js"></script>
 </body>

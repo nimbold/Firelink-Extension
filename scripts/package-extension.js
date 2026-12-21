@@ -6,9 +6,11 @@ const rootDir = path.resolve(__dirname, "..");
 
 const sharedEntries = [
   "background.js",
+  "capture-rules.js",
   "content.js",
   "icons",
   "_locales",
+  "options",
   "popup",
   "protocol.js"
 ];
@@ -70,6 +72,7 @@ function buildSafariPrototype(outputRoot = path.join(rootDir, "dist")) {
   const manifest = readManifest();
   delete manifest.browser_specific_settings;
   delete manifest.content_scripts;
+  delete manifest.options_ui;
   manifest.background = {
     ...(manifest.background || {}),
     persistent: false

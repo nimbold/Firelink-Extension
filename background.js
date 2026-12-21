@@ -1,9 +1,24 @@
 const ALLOWED_SCHEMES = new Set(["http:", "https:", "ftp:", "sftp:", "magnet:"]);
 const PAGE_MEDIA_SCHEMES = new Set(["http:", "https:"]);
 
+function normalizeCaptureRulesSetting(value) {
+  if (globalThis.FirelinkCaptureRules?.normalizeCaptureRules) {
+    return globalThis.FirelinkCaptureRules.normalizeCaptureRules(value);
+  }
+  return {
+    mode: "all",
+    minFileSizeEnabled: false,
+    minFileSizeValue: 500,
+    minFileSizeUnit: "MB",
+    extensions: [],
+    domains: []
+  };
+}
+
 const defaultSettings = {
   globalCapture: true,
   siteToggles: {},
+  captureRules: normalizeCaptureRulesSetting(),
   extensionToken: "",
   language: "system",
   launchTimeoutCount: 0,
@@ -72,12 +87,18 @@ let mediaHandoffSequence = 0;
 const SETTINGS_KEYS = [
   "globalCapture",
   "siteToggles",
+  "captureRules",
   "extensionToken",
   "language",
   "launchTimeoutCount",
   "launchCooldownUntil"
 ];
-const CAPTURE_POLICY_KEYS = new Set(["globalCapture", "siteToggles", "extensionToken"]);
+const CAPTURE_POLICY_KEYS = new Set([
+  "globalCapture",
+  "siteToggles",
+  "captureRules",
+  "extensionToken"
+]);
 let settingsLoadInProgress = true;
 const settingsChangedDuringLoad = new Set();
 let capturePolicyRevision = 0;
@@ -153,6 +174,9 @@ const settingsLoaded = new Promise(resolve => {
     if (result.siteToggles !== undefined && !settingsChangedDuringLoad.has("siteToggles")) {
       cachedSettings.siteToggles = normalizeSiteToggles(result.siteToggles);
     }
+    if (result.captureRules !== undefined && !settingsChangedDuringLoad.has("captureRules")) {
+      cachedSettings.captureRules = normalizeCaptureRulesSetting(result.captureRules);
+    }
     if (result.extensionToken !== undefined && !settingsChangedDuringLoad.has("extensionToken")) {
       cachedSettings.extensionToken = normalizeExtensionToken(result.extensionToken);
     }
@@ -192,6 +216,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
       ? normalizeExtensionToken(change.newValue)
       : key === "siteToggles"
       ? normalizeSiteToggles(change.newValue)
+      : key === "captureRules"
+      ? normalizeCaptureRulesSetting(change.newValue)
       : key === "launchTimeoutCount"
       ? normalizeNonNegativeInteger(change.newValue)
       : key === "launchCooldownUntil"
@@ -1734,6 +1760,104 @@ function automaticCaptureAllowedForDownload(rawURL, referrer = "") {
     && captureEnabledForURL(settingsURL);
 }
 
+function normalizePositiveByteCount(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : undefined;
+}
+
+function buildCaptureRuleCandidate(recordOrItem, liveItem = null, observedFields = null, options = {}) {
+  const url = typeof recordOrItem?.url === "string"
+    ? recordOrItem.url
+    : typeof liveItem?.url === "string"
+    ? liveItem.url
+    : "";
+  const finalUrl = typeof liveItem?.finalUrl === "string" && liveItem.finalUrl
+    ? liveItem.finalUrl
+    : typeof observedFields?.finalUrl === "string" && observedFields.finalUrl
+    ? observedFields.finalUrl
+    : typeof recordOrItem?.finalUrl === "string" && recordOrItem.finalUrl
+    ? recordOrItem.finalUrl
+    : "";
+  const referrer = typeof recordOrItem?.referrer === "string"
+    ? recordOrItem.referrer
+    : typeof liveItem?.referrer === "string"
+    ? liveItem.referrer
+    : "";
+  const liveFilename = normalizeCaptureFilename(liveItem?.filename);
+  const observedFilename = normalizeCaptureFilename(observedFields?.filename);
+  const recordFilename = normalizeCaptureFilename(recordOrItem?.filename);
+  const filename = isUsableCaptureFilename(liveFilename)
+    ? liveFilename
+    : isUsableCaptureFilename(observedFilename)
+    ? observedFilename
+    : isUsableCaptureFilename(recordFilename)
+    ? recordFilename
+    : liveFilename || observedFilename || recordFilename;
+  const mime = typeof liveItem?.mime === "string" && liveItem.mime
+    ? liveItem.mime
+    : typeof observedFields?.mime === "string" && observedFields.mime
+    ? observedFields.mime
+    : typeof recordOrItem?.mime === "string" && recordOrItem.mime
+    ? recordOrItem.mime
+    : "";
+  const totalBytes = normalizePositiveByteCount(liveItem?.totalBytes)
+    ?? normalizePositiveByteCount(observedFields?.totalBytes)
+    ?? normalizePositiveByteCount(recordOrItem?.totalBytes);
+  const fileSize = normalizePositiveByteCount(liveItem?.fileSize)
+    ?? normalizePositiveByteCount(observedFields?.fileSize)
+    ?? normalizePositiveByteCount(recordOrItem?.fileSize);
+
+  return {
+    url,
+    finalUrl,
+    referrer,
+    filename,
+    hasUsableFilename: isUsableCaptureFilename(filename),
+    mime,
+    totalBytes,
+    fileSize,
+    isTorrent: options.isTorrent === true || isTorrentDownload({ url, finalUrl, mime }, filename),
+    isMagnet: options.isMagnet === true || isMagnetURL(url),
+    settled: options.settled === true
+  };
+}
+
+function evaluateAutomaticCaptureCandidate(candidate = {}) {
+  if (!automaticCaptureAllowedForDownload(candidate.url, candidate.referrer)) {
+    return { allowed: false, definitive: true, reason: "policy-disabled" };
+  }
+  const hasValidReferrer = (() => {
+    if (typeof candidate.referrer !== "string" || !candidate.referrer.trim()) {
+      return false;
+    }
+    try {
+      new URL(candidate.referrer);
+      return true;
+    } catch (error) {
+      return false;
+    }
+  })();
+  if (!hasValidReferrer
+    && typeof candidate.finalUrl === "string"
+    && candidate.finalUrl
+    && !captureEnabledForURL(candidate.finalUrl)) {
+    return { allowed: false, definitive: true, reason: "site-disabled" };
+  }
+  if (!globalThis.FirelinkCaptureRules?.matchesCaptureRules) {
+    return { allowed: true, definitive: true, reason: "rules-unavailable" };
+  }
+  const result = globalThis.FirelinkCaptureRules.matchesCaptureRules(
+    cachedSettings.captureRules,
+    candidate
+  );
+  return {
+    allowed: result.matched === true,
+    definitive: result.definitive === true,
+    reason: result.reason
+  };
+}
+
 function notify(title, message) {
   if (!chrome.notifications?.create) {
     return false;
@@ -1968,6 +2092,8 @@ function mutatePendingCaptureMap(mutator) {
 }
 
 function createPendingCaptureRecord(downloadItem, phase = "paused", filename) {
+  const totalBytes = normalizePositiveByteCount(downloadItem.totalBytes);
+  const fileSize = normalizePositiveByteCount(downloadItem.fileSize);
   return {
     id: downloadItem.id,
     url: downloadItem.url,
@@ -1983,6 +2109,8 @@ function createPendingCaptureRecord(downloadItem, phase = "paused", filename) {
       ? { startTime: String(downloadItem.startTime) }
       : {}),
     mime: typeof downloadItem.mime === "string" ? downloadItem.mime : undefined,
+    ...(totalBytes !== undefined ? { totalBytes } : {}),
+    ...(fileSize !== undefined ? { fileSize } : {}),
     phase,
     updatedAt: Date.now()
   };
@@ -3324,7 +3452,12 @@ async function handleAutomaticCapture(
 
     await settingsLoaded;
 
-    if (!automaticCaptureAllowedForDownload(record.url, record.referrer)) {
+    const preSettleDecision = evaluateAutomaticCaptureCandidate(
+      buildCaptureRuleCandidate(record, downloadItem, session.observedDownloadFields, {
+        settled: false
+      })
+    );
+    if (!preSettleDecision.allowed && preSettleDecision.definitive) {
       if (filenameWait) {
         filenameWait.cancel();
       }
@@ -3376,12 +3509,27 @@ async function handleAutomaticCapture(
       && session.observedDownloadFields.mime) {
       record.mime = session.observedDownloadFields.mime;
     }
+    const observedTotalBytes = normalizePositiveByteCount(currentDownload.totalBytes)
+      ?? normalizePositiveByteCount(session.observedDownloadFields.totalBytes);
+    if (observedTotalBytes !== undefined) {
+      record.totalBytes = observedTotalBytes;
+    }
+    const observedFileSize = normalizePositiveByteCount(currentDownload.fileSize)
+      ?? normalizePositiveByteCount(session.observedDownloadFields.fileSize);
+    if (observedFileSize !== undefined) {
+      record.fileSize = observedFileSize;
+    }
     let torrent = isDefiniteTorrentDownload(
       record,
       currentDownload,
       session.observedDownloadFields
     );
-    if (!automaticCaptureAllowedForDownload(record.url, record.referrer)) {
+    if (!evaluateAutomaticCaptureCandidate(
+      buildCaptureRuleCandidate(record, currentDownload, session.observedDownloadFields, {
+        settled: true,
+        isTorrent: torrent
+      })
+    ).allowed) {
       await removePendingCaptureAndResume(record.id, session);
       return;
     }
@@ -3389,6 +3537,8 @@ async function handleAutomaticCapture(
       filename: record.filename,
       finalUrl: record.finalUrl,
       mime: record.mime,
+      ...(record.totalBytes !== undefined ? { totalBytes: record.totalBytes } : {}),
+      ...(record.fileSize !== undefined ? { fileSize: record.fileSize } : {}),
       phase: "ready"
     })) {
       await resumeAndForgetAutomaticCapture(record.id, session);
@@ -3398,7 +3548,12 @@ async function handleAutomaticCapture(
       await resumeAndForgetAutomaticCapture(record.id, session);
       return;
     }
-    if (!automaticCaptureAllowedForDownload(record.url, record.referrer)) {
+    if (!evaluateAutomaticCaptureCandidate(
+      buildCaptureRuleCandidate(record, currentDownload, session.observedDownloadFields, {
+        settled: true,
+        isTorrent: torrent
+      })
+    ).allowed) {
       await abandonBeforeHandoff();
       return;
     }
@@ -3435,11 +3590,30 @@ async function handleAutomaticCapture(
       && session.observedDownloadFields.mime) {
       record.mime = session.observedDownloadFields.mime;
     }
+    const finalTotalBytes = normalizePositiveByteCount(ownedBeforeSend.totalBytes)
+      ?? normalizePositiveByteCount(session.observedDownloadFields.totalBytes);
+    if (finalTotalBytes !== undefined) {
+      record.totalBytes = finalTotalBytes;
+    }
+    const finalFileSize = normalizePositiveByteCount(ownedBeforeSend.fileSize)
+      ?? normalizePositiveByteCount(session.observedDownloadFields.fileSize);
+    if (finalFileSize !== undefined) {
+      record.fileSize = finalFileSize;
+    }
     torrent = isDefiniteTorrentDownload(
       record,
       ownedBeforeSend,
       session.observedDownloadFields
     );
+    if (!evaluateAutomaticCaptureCandidate(
+      buildCaptureRuleCandidate(record, ownedBeforeSend, session.observedDownloadFields, {
+        settled: true,
+        isTorrent: torrent
+      })
+    ).allowed) {
+      await abandonBeforeHandoff();
+      return;
+    }
 
     const handoffPolicyRevision = capturePolicyRevision;
     let accepted = false;
@@ -3486,7 +3660,12 @@ async function handleAutomaticCapture(
     }
 
     if (capturePolicyRevision !== handoffPolicyRevision
-      || !automaticCaptureAllowedForDownload(record.url, record.referrer)
+      || !evaluateAutomaticCaptureCandidate(
+        buildCaptureRuleCandidate(record, ownedBeforeSend, session.observedDownloadFields, {
+          settled: true,
+          isTorrent: torrent
+        })
+      ).allowed
       || automaticCaptureInvalidated(session)) {
       // The request may already have reached Firelink. The safe outcome is to
       // keep the browser download paused and require the user to reconcile the
@@ -3713,7 +3892,12 @@ async function recoverPendingCaptures() {
 
           const recoveredTorrentDownload = isCompletedTorrentDownload(record, downloadItem);
           if (recoveredTorrentDownload
-            && automaticCaptureAllowedForDownload(record.url, record.referrer)) {
+            && evaluateAutomaticCaptureCandidate(
+              buildCaptureRuleCandidate(record, downloadItem, null, {
+                settled: true,
+                isTorrent: true
+              })
+            ).allowed) {
             const recoveredDownloadItem = {
               ...downloadItem,
               url: record.url,
@@ -3743,7 +3927,10 @@ async function recoverPendingCaptures() {
           continue;
         }
 
-        if (!automaticCaptureAllowedForDownload(record.url, record.referrer)) {
+        const recoveryDecision = evaluateAutomaticCaptureCandidate(
+          buildCaptureRuleCandidate(record, downloadItem, null, { settled: false })
+        );
+        if (!recoveryDecision.allowed && recoveryDecision.definitive) {
           if (downloadItem.paused === true) {
             if (automaticCaptureInvalidated(session)) {
               const removed = await removePendingCapture(record.id);
@@ -4254,7 +4441,13 @@ async function captureAutomaticTorrent(request, sender) {
     // A blob/data document can be the sender tab's URL. It is not a site
     // policy origin, so evaluate the page URL recovered by the content script
     // instead of letting an opaque referrer bypass a site exclusion.
-    if (!automaticCaptureAllowedForDownload(sourceURL, sourceURL)) {
+    if (!evaluateAutomaticCaptureCandidate({
+      url: sourceURL,
+      referrer: sourceURL,
+      filename,
+      isTorrent: true,
+      settled: true
+    }).allowed) {
       return { intercepted: false, ambiguous: false };
     }
 
@@ -4305,7 +4498,14 @@ async function captureAutomaticTorrent(request, sender) {
   }
 
   await settingsLoaded;
-  if (!automaticCaptureAllowedForDownload(url, referer)) {
+  if (!evaluateAutomaticCaptureCandidate({
+    url,
+    referrer: referer,
+    filename,
+    isTorrent: torrent || filenameTorrent,
+    isMagnet: magnet,
+    settled: true
+  }).allowed) {
     if (!magnet) {
       return { intercepted: false, ambiguous: false };
     }
@@ -4764,6 +4964,14 @@ function downloadChangeFields(change) {
   if (typeof mime === "string" && mime) {
     fields.mime = mime;
   }
+  const totalBytes = normalizePositiveByteCount(change.totalBytes?.current);
+  if (totalBytes !== undefined) {
+    fields.totalBytes = totalBytes;
+  }
+  const fileSize = normalizePositiveByteCount(change.fileSize?.current);
+  if (fileSize !== undefined) {
+    fields.fileSize = fileSize;
+  }
   return fields;
 }
 
@@ -4836,6 +5044,12 @@ chrome.downloads?.onChanged?.addListener(change => {
     return;
   }
   const fields = downloadChangeFields(change);
+  const active = activeAutomaticCaptures.has(change.id);
+  const activeSession = active ? activeAutomaticCaptures.get(change.id) : null;
+  if (activeSession && Object.keys(fields).length > 0) {
+    Object.assign(activeSession.observedDownloadFields, fields);
+    void updatePendingCapture(change.id, fields).catch(() => {});
+  }
   const filename = change.filename?.current;
   if (filename !== undefined && isUsableCaptureFilename(filename)) {
     settleDownloadFilenameWait(change.id, filename);
@@ -4849,13 +5063,8 @@ chrome.downloads?.onChanged?.addListener(change => {
     settleDownloadFilenameWait(change.id);
   }
 
-  const active = activeAutomaticCaptures.has(change.id);
-  if (active) {
-    const session = activeAutomaticCaptures.get(change.id);
-    Object.assign(session.observedDownloadFields, fields);
-    if (Object.keys(fields).length > 0) {
-      void updatePendingCapture(change.id, fields).catch(() => {});
-    }
+  if (activeSession) {
+    const session = activeSession;
     const stateOnlyInterruption = state === "interrupted"
       && change.paused?.current === undefined;
     const cleanupResumeWithoutState = resumed
@@ -4916,7 +5125,12 @@ chrome.downloads?.onCreated?.addListener(async downloadItem => {
   const filenameWait = waitForDownloadFilename(downloadItem);
 
   await settingsLoaded;
-  if (!automaticCaptureAllowedForDownload(downloadItem.url, downloadItem.referrer)) {
+  const initialDecision = evaluateAutomaticCaptureCandidate(
+    buildCaptureRuleCandidate(downloadItem, downloadItem, session.observedDownloadFields, {
+      settled: false
+    })
+  );
+  if (!initialDecision.allowed && initialDecision.definitive) {
     activeAutomaticCaptures.delete(downloadItem.id);
     filenameWait.cancel();
     return;
@@ -4955,8 +5169,13 @@ chrome.downloads?.onCreated?.addListener(async downloadItem => {
       allowCompletedTorrent: true
     });
   }
+  const prePauseDecision = evaluateAutomaticCaptureCandidate(
+    buildCaptureRuleCandidate(record, downloadItem, session.observedDownloadFields, {
+      settled: false
+    })
+  );
   if ((automaticCaptureInvalidated(session) && !completedTorrent)
-    || !automaticCaptureAllowedForDownload(record.url, record.referrer)) {
+    || (!prePauseDecision.allowed && prePauseDecision.definitive)) {
     const removed = await removePendingCapture(record.id);
     if (!removed) {
       schedulePendingCaptureRecovery();

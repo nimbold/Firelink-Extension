@@ -1,5 +1,38 @@
 document.addEventListener('DOMContentLoaded', () => {
   const { catalogs, localeCodes, themes, resolveLocale, normalizeLanguagePreference, normalizeTheme } = globalThis.FirelinkPopupI18n;
+  const captureRulesApi = globalThis.FirelinkCaptureRules || {
+    DEFAULT_CAPTURE_RULES: {
+      mode: 'all',
+      minFileSizeEnabled: false,
+      minFileSizeValue: 500,
+      minFileSizeUnit: 'MB',
+      extensions: [],
+      domains: []
+    },
+    normalizeCaptureRules: (value) => (
+      value && typeof value === 'object'
+        ? {
+          mode: value.mode === 'rules' ? 'rules' : 'all',
+          minFileSizeEnabled: value.minFileSizeEnabled === true,
+          minFileSizeValue: typeof value.minFileSizeValue === 'number' && value.minFileSizeValue > 0
+            ? value.minFileSizeValue
+            : 500,
+          minFileSizeUnit: ['KB', 'MB', 'GB'].includes(value.minFileSizeUnit)
+            ? value.minFileSizeUnit
+            : 'MB',
+          extensions: Array.isArray(value.extensions) ? value.extensions : [],
+          domains: Array.isArray(value.domains) ? value.domains : []
+        }
+        : {
+          mode: 'all',
+          minFileSizeEnabled: false,
+          minFileSizeValue: 500,
+          minFileSizeUnit: 'MB',
+          extensions: [],
+          domains: []
+        }
+    )
+  };
   const callBrowserApi = (target, methodName, args = []) => {
     const method = target?.[methodName];
     if (typeof method !== 'function') {
@@ -35,6 +68,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const siteToggle = document.getElementById('site-toggle');
   const siteSettingRow = document.getElementById('site-setting-row');
   const hostnameSpan = document.getElementById('current-hostname');
+  const captureRulesBtn = document.getElementById('capture-rules-btn');
+  const captureRulesLabel = document.getElementById('capture-rules-label');
+  const captureRulesSummary = document.getElementById('capture-rules-summary');
   const settingsToggle = document.getElementById('settings-toggle');
   const settingsPanel = document.getElementById('settings-panel');
   const languageLabel = document.getElementById('language-label');
@@ -60,6 +96,9 @@ document.addEventListener('DOMContentLoaded', () => {
   if (!hasDownloadCapture) {
     document.getElementById('capture-downloads-row').hidden = true;
     siteSettingRow.hidden = true;
+    if (captureRulesBtn) {
+      captureRulesBtn.hidden = true;
+    }
   }
   if (!hasMediaFetch) {
     fetchMediaBtn.hidden = true;
@@ -73,7 +112,8 @@ document.addEventListener('DOMContentLoaded', () => {
     media: 'currentTab',
     activeTab: null,
     pairingExpanded: false,
-    saveState: 'idle'
+    saveState: 'idle',
+    captureRules: captureRulesApi.normalizeCaptureRules()
   };
   let saveResetTimer = null;
   let connectionRequestId = 0;
@@ -183,6 +223,9 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('fetch-media-label').textContent = current.fetchMedia;
     document.getElementById('capture-downloads-label').textContent = current.captureDownloads;
     document.getElementById('disable-on-site-label').textContent = current.disableOnSite;
+    if (captureRulesLabel) {
+      captureRulesLabel.textContent = current.captureRules;
+    }
     document.getElementById('pairing-label').textContent = current.pairingToken;
     tokenInput.placeholder = current.pasteTokenPlaceholder;
     saveTokenBtn.textContent = state.saveState === 'saved'
@@ -195,7 +238,41 @@ document.addEventListener('DOMContentLoaded', () => {
     renderSettingsOptions();
     renderConnection();
     renderMediaStatus();
+    renderCaptureRulesSummary();
     renderPairing();
+  };
+
+  const renderCaptureRulesSummary = () => {
+    if (!captureRulesSummary) return;
+    const current = catalog();
+    const rules = state.captureRules;
+    if (rules.mode !== 'rules') {
+      captureRulesSummary.textContent = current.captureRulesAll;
+      return;
+    }
+    const parts = [];
+    if (rules.minFileSizeEnabled) {
+      parts.push(
+        current.captureRulesSizeTag
+          .replace('{value}', String(rules.minFileSizeValue))
+          .replace('{unit}', rules.minFileSizeUnit)
+      );
+    }
+    if (rules.extensions.length > 0) {
+      const extTemplate = rules.extensions.length === 1
+        ? current.captureRulesExtTagOne
+        : current.captureRulesExtTag;
+      parts.push(extTemplate.replace('{count}', String(rules.extensions.length)));
+    }
+    if (rules.domains.length > 0) {
+      const domainTemplate = rules.domains.length === 1
+        ? current.captureRulesDomainTagOne
+        : current.captureRulesDomainTag;
+      parts.push(domainTemplate.replace('{count}', String(rules.domains.length)));
+    }
+    captureRulesSummary.textContent = parts.length > 0
+      ? parts.join(' · ')
+      : current.captureRulesNone;
   };
 
   const renderConnection = () => {
@@ -443,6 +520,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
   saveTokenBtn.addEventListener('click', saveToken);
 
+  if (captureRulesBtn) {
+    captureRulesBtn.addEventListener('click', () => {
+      void callBrowserApi(chrome.runtime, 'openOptionsPage').then((result) => {
+        if (!result.ok && chrome.tabs?.create && chrome.runtime?.getURL) {
+          void callBrowserApi(chrome.tabs, 'create', [{
+            url: chrome.runtime.getURL('options/options.html')
+          }]);
+        }
+      });
+    });
+  }
+
   fetchMediaBtn.addEventListener('click', () => {
     if (!isMediaFetchableTab(state.activeTab)) {
       setMediaStatusForTab(state.activeTab);
@@ -556,6 +645,12 @@ document.addEventListener('DOMContentLoaded', () => {
       siteToggle.checked = persistedSettings.siteToggles[hostname] === true;
     }
 
+    const captureRulesChange = changes.captureRules;
+    if (captureRulesChange && typeof captureRulesChange === 'object') {
+      state.captureRules = captureRulesApi.normalizeCaptureRules(captureRulesChange.newValue);
+      renderCaptureRulesSummary();
+    }
+
     const extensionTokenChange = changes.extensionToken;
     if (extensionTokenChange && typeof extensionTokenChange === 'object'
       && document.activeElement !== tokenInput) {
@@ -569,7 +664,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (chrome.storage.onChanged?.addListener) {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
-      for (const key of ['globalCapture', 'siteToggles', 'theme', 'language', 'extensionToken']) {
+      for (const key of ['globalCapture', 'siteToggles', 'captureRules', 'theme', 'language', 'extensionToken']) {
         if (changes?.[key] && typeof changes[key] === 'object' && storageLoading) {
           storageChangedDuringLoad.add(key);
         }
@@ -579,7 +674,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   void callBrowserApi(chrome.storage.local, 'get', [
-    ['globalCapture', 'siteToggles', 'theme', 'language', 'extensionToken']
+    ['globalCapture', 'siteToggles', 'captureRules', 'theme', 'language', 'extensionToken']
   ]).then((storageResult) => {
     let result = storageResult.ok ? storageResult.value : null;
     result = result && typeof result === 'object' ? result : {};
@@ -605,6 +700,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (!storageChangedDuringLoad.has('siteToggles')) {
       persistedSettings.siteToggles = normalizeSiteToggles(result.siteToggles);
+    }
+    if (!storageChangedDuringLoad.has('captureRules')) {
+      state.captureRules = captureRulesApi.normalizeCaptureRules(result.captureRules);
     }
     storageLoading = false;
     state.pairingExpanded = !tokenInput.value;
