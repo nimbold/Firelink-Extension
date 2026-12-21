@@ -289,6 +289,11 @@ document.addEventListener('DOMContentLoaded', () => {
     } else if (state.connection === 'invalid') {
       statusIndicator.classList.add('disconnected');
       statusText.textContent = current.invalidToken;
+    } else if (state.connection === 'updateRequired') {
+      statusIndicator.classList.add('disconnected');
+      statusText.textContent = current.notifications?.updateTitle || 'Firelink Update Required';
+    } else if (state.connection === 'starting') {
+      statusText.textContent = current.notifications?.startingTitle || 'Firelink Is Starting';
     } else {
       statusIndicator.classList.add('disconnected');
       statusText.textContent = current.appClosed;
@@ -327,6 +332,10 @@ document.addEventListener('DOMContentLoaded', () => {
       pairingDesc.textContent = current.connectedSecurely;
     } else if (state.connection === 'invalid') {
       pairingDesc.textContent = current.invalidTokenUpdate;
+    } else if (state.connection === 'updateRequired') {
+      pairingDesc.textContent = current.notifications?.updateMessage || current.tokenSavedOffline;
+    } else if (state.connection === 'starting') {
+      pairingDesc.textContent = current.notifications?.startingMessage || current.checkingConnection;
     } else if (state.connection === 'checking') {
       pairingDesc.textContent = current.checkingConnection;
     } else {
@@ -398,6 +407,18 @@ document.addEventListener('DOMContentLoaded', () => {
         state.connection = 'invalid';
         setPairingExpanded(true);
         renderConnection();
+        return;
+      }
+      if (error?.serverReached && error.status === 426) {
+        state.connection = 'updateRequired';
+        renderConnection();
+        renderPairing();
+        return;
+      }
+      if (error?.serverReached && error.status === 503) {
+        state.connection = 'starting';
+        renderConnection();
+        renderPairing();
         return;
       }
 

@@ -77,7 +77,7 @@ function loadBackgroundHelpers() {
         onErrorOccurred: eventTarget
       },
       contextMenus: {
-        create: noop,
+        create: (_item, cb) => cb?.(),
         removeAll: cb => cb?.(),
         onClicked: eventTarget
       },

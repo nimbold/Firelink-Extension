@@ -11,7 +11,8 @@ const popupSource = fs.readFileSync(path.join(__dirname, "..", "popup", "popup.j
 function createPopupFixture({
   activeTabs = [{ id: 42, url: "https://example.com/watch" }],
   storage = {},
-  manifest = null
+  manifest = null,
+  signedFetch = async () => ({ ok: true })
 } = {}) {
   const elements = new Map();
   const messages = [];
@@ -65,7 +66,12 @@ function createPopupFixture({
     "capture-downloads-label", "disable-on-site-label", "pairing-label"
   ];
   ids.forEach(id => elements.set(id, makeElement()));
-  elements.get("connection-status").querySelector = () => makeElement();
+  const statusIndicator = makeElement();
+  const statusText = makeElement();
+  elements.set("__statusIndicator", statusIndicator);
+  elements.set("__statusText", statusText);
+  elements.get("connection-status").querySelector = (selector) =>
+    selector === ".status-text" ? statusText : statusIndicator;
 
   const context = vm.createContext({
     console,
@@ -87,7 +93,7 @@ function createPopupFixture({
     },
     FirelinkPopupI18n: popupI18n,
     FirelinkCaptureRules: captureRulesApi,
-    FirelinkProtocol: { signedFetch: async () => ({ ok: true }) },
+    FirelinkProtocol: { signedFetch },
     chrome: {
       runtime,
       tabs: {
@@ -328,7 +334,12 @@ test("persists the first site exclusion when storage has no siteToggles key", as
     "capture-downloads-label", "disable-on-site-label", "pairing-label"
   ];
   ids.forEach(id => elements.set(id, makeElement()));
-  elements.get("connection-status").querySelector = () => makeElement();
+  const statusIndicator = makeElement();
+  const statusText = makeElement();
+  elements.set("__statusIndicator", statusIndicator);
+  elements.set("__statusText", statusText);
+  elements.get("connection-status").querySelector = (selector) =>
+    selector === ".status-text" ? statusText : statusIndicator;
 
   const context = vm.createContext({
     console,
@@ -421,7 +432,12 @@ test("serializes pairing-token saves so the latest value wins", async () => {
     "capture-downloads-label", "disable-on-site-label", "pairing-label"
   ];
   ids.forEach(id => elements.set(id, makeElement()));
-  elements.get("connection-status").querySelector = () => makeElement();
+  const statusIndicator = makeElement();
+  const statusText = makeElement();
+  elements.set("__statusIndicator", statusIndicator);
+  elements.set("__statusText", statusText);
+  elements.get("connection-status").querySelector = (selector) =>
+    selector === ".status-text" ? statusText : statusIndicator;
 
   const context = vm.createContext({
     console,
@@ -523,7 +539,12 @@ test("rolls back optimistic settings when browser storage rejects", async () => 
     "capture-downloads-label", "disable-on-site-label", "pairing-label"
   ];
   ids.forEach(id => elements.set(id, makeElement()));
-  elements.get("connection-status").querySelector = () => makeElement();
+  const statusIndicator = makeElement();
+  const statusText = makeElement();
+  elements.set("__statusIndicator", statusIndicator);
+  elements.set("__statusText", statusText);
+  elements.get("connection-status").querySelector = (selector) =>
+    selector === ".status-text" ? statusText : statusIndicator;
 
   const context = vm.createContext({
     console,
@@ -616,4 +637,28 @@ test("popup summarizes capture rules, opens options page, and hides row without 
   });
   await safariFixture.ready;
   assert.equal(safariFixture.elements.get("capture-rules-btn").hidden, true);
+});
+
+test("popup distinguishes HTTP 426 (update required) and HTTP 503 (starting) from offline", async () => {
+  const updateError = new Error("Update required");
+  updateError.serverReached = true;
+  updateError.status = 426;
+  const updateFixture = createPopupFixture({
+    storage: { extensionToken: "pairing-token" },
+    signedFetch: async () => { throw updateError; }
+  });
+  await updateFixture.ready;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(updateFixture.elements.get("__statusText").textContent, "Firelink Update Required");
+
+  const startingError = new Error("Starting");
+  startingError.serverReached = true;
+  startingError.status = 503;
+  const startingFixture = createPopupFixture({
+    storage: { extensionToken: "pairing-token" },
+    signedFetch: async () => { throw startingError; }
+  });
+  await startingFixture.ready;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(startingFixture.elements.get("__statusText").textContent, "Firelink Is Starting");
 });

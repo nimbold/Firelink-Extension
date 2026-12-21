@@ -105,10 +105,11 @@ function createBackgroundContext(signedFetch, options = {}) {
       onClicked: {
         addListener(listener) { listeners.contextMenu = listener; }
       },
-      create(item) {
+      create(item, callback) {
         contextMenuItems.push(item);
         if (options.promiseOnly) return Promise.resolve();
-        return undefined;
+        callback?.();
+        return item?.id;
       },
       removeAll(callback) {
         contextMenuItems.length = 0;
@@ -6430,7 +6431,7 @@ test("future-skewed completed torrent replayed on startup does not open launch t
   assert.equal(fixture.getPendingCaptures()["705"], undefined);
 });
 
-test("normalizeURL rejects malformed magnet and empty-host URLs while accepting valid v1/v2 magnets", () => {
+test("normalizeURL rejects malformed, non-empty-path, conflicting, and v2-only magnets while accepting valid v1 and hybrid magnets", () => {
   const fixture = createBackgroundContext(async () => ({ ok: true }));
   assert.equal(vm.runInContext('normalizeURL("magnet:")', fixture.context), null);
   assert.equal(vm.runInContext('normalizeURL("magnet:?dn=test")', fixture.context), null);
@@ -6440,9 +6441,23 @@ test("normalizeURL rejects malformed magnet and empty-host URLs while accepting 
     vm.runInContext('normalizeURL("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")', fixture.context),
     "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
   );
+  // Hybrid v1 + v2 magnets are accepted.
+  assert.equal(
+    vm.runInContext('normalizeURL("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&xt=urn:btmh:1220" + "a".repeat(64))', fixture.context),
+    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&xt=urn:btmh:1220" + "a".repeat(64)
+  );
+  // BitTorrent v2-only (no v1 btih), conflicting btih, and non-empty path magnets are rejected.
   assert.equal(
     vm.runInContext('normalizeURL("magnet:?xt=urn:btmh:1220" + "a".repeat(64))', fixture.context),
-    "magnet:?xt=urn:btmh:1220" + "a".repeat(64)
+    null
+  );
+  assert.equal(
+    vm.runInContext('normalizeURL("magnet:foo?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")', fixture.context),
+    null
+  );
+  assert.equal(
+    vm.runInContext('normalizeURL("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98")', fixture.context),
+    null
   );
 });
 
@@ -6979,4 +6994,69 @@ test("changing captureRules mid-capture updates policy and resumes instead of ha
 
   assert.equal(payloads.length, 0);
   assert.ok(fixture.downloadActions.some(([action, id]) => action === "resume" && id === 508));
+});
+
+test("resolveCookieStoreId infers Chromium incognito store via tabs.query when CookieStore.incognito is absent", async () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }), {
+    cookieStores: [
+      { id: "0", tabIds: [10, 11] },
+      { id: "1", tabIds: [20] }
+    ]
+  });
+  fixture.context.chrome.tabs.query = (_query, callback) => {
+    callback([
+      { id: 10, incognito: false, url: "https://example.com/" },
+      { id: 11, incognito: false, url: "https://example.com/2" },
+      { id: 20, incognito: true, url: "https://private.example/file" }
+    ]);
+  };
+
+  const storeId = await vm.runInContext(
+    'resolveCookieStoreId({ incognito: true })',
+    fixture.context
+  );
+  assert.equal(storeId, "1");
+});
+
+test("captureAutomaticTorrent refuses Firelink interception on Safari MV3 while preserving magnet fallback", async () => {
+  let sentRequests = 0;
+  const fixture = createBackgroundContext(async () => {
+    sentRequests += 1;
+    return { ok: true };
+  }, {
+    omitDownloadsApi: true,
+    omitCookiesApi: true
+  });
+
+  const magnetResult = await vm.runInContext(
+    'captureAutomaticTorrent({ url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" }, { tab: { id: 1, url: "https://example.com" } })',
+    fixture.context
+  );
+  assert.equal(sentRequests, 0);
+  assert.equal(magnetResult.fallback, true);
+  assert.equal(magnetResult.intercepted, true);
+  assert.equal(magnetResult.ambiguous, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(fixture.updatedTabs)), [
+    { id: 1, details: { url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" } }
+  ]);
+
+  const torrentResult = await vm.runInContext(
+    'captureAutomaticTorrent({ url: "https://example.com/archive.torrent" }, { tab: { id: 1, url: "https://example.com" } })',
+    fixture.context
+  );
+  assert.equal(sentRequests, 0);
+  assert.equal(torrentResult.intercepted, false);
+  assert.equal(torrentResult.ambiguous, false);
+});
+
+test("isValidMagnetURL rejects trailing empty hash fragments and accepts trimmed btih values", () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  assert.equal(
+    vm.runInContext('normalizeURL("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567#")', fixture.context),
+    null
+  );
+  assert.equal(
+    vm.runInContext('normalizeURL("magnet:?xt=urn:btih:%200123456789abcdef0123456789abcdef01234567%20") !== null', fixture.context),
+    true
+  );
 });

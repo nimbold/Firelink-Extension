@@ -325,14 +325,24 @@ async function registerContextMenusNow() {
   for (const item of items) {
     try {
       const createPromise = new Promise(resolve => {
+        let fallbackTimer = null;
         try {
           let settled = false;
           const finish = () => {
             if (!settled) {
               settled = true;
+              if (fallbackTimer !== null) {
+                clearTimeout(fallbackTimer);
+                fallbackTimer = null;
+              }
               resolve();
             }
           };
+          // Native WebExtension chrome.contextMenus.create.length is 0 in real
+          // Chromium/Firefox bindings, so never use .length < 2 as a sync
+          // completion shortcut. Always await the callback or returned Promise
+          // (with a bounded safety timer so a broken mock cannot hang forever).
+          fallbackTimer = setTimeout(finish, 2000);
           const result = chrome.contextMenus.create(item, () => {
             if (chrome.runtime?.lastError) {
               console.error("Firelink context menu registration failed:", chrome.runtime.lastError);
@@ -344,10 +354,11 @@ async function registerContextMenusNow() {
               console.error("Firelink context menu registration failed:", error);
               finish();
             });
-          } else if (chrome.contextMenus.create.length < 2) {
-            finish();
           }
         } catch (error) {
+          if (fallbackTimer !== null) {
+            clearTimeout(fallbackTimer);
+          }
           console.error("Firelink context menu registration failed:", error);
           resolve();
         }
@@ -392,18 +403,74 @@ chrome.runtime.onInstalled.addListener(() => {
   void settingsLoaded.then(registerContextMenus);
 });
 
+const MAGNET_BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+
+function decodeMagnetBase32ToHex(input) {
+  const normalized = input.trim().toLowerCase();
+  if (normalized.length !== 32) {
+    return null;
+  }
+  let bits = 0;
+  let value = 0;
+  const bytes = [];
+  for (const ch of normalized) {
+    const idx = MAGNET_BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) {
+      return null;
+    }
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((value >>> bits) & 0xff);
+    }
+  }
+  if (bytes.length !== 20) {
+    return null;
+  }
+  return bytes.map(byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 function isValidMagnetURL(url) {
   if (!url || url.protocol !== "magnet:") {
     return false;
   }
-  if (url.username || url.password || url.hostname || url.port || url.hash) {
+  if (
+    url.username ||
+    url.password ||
+    url.hostname ||
+    url.port ||
+    url.pathname ||
+    url.hash ||
+    url.href.includes("#")
+  ) {
     return false;
   }
   const xtValues = url.searchParams.getAll("xt");
-  return xtValues.some(xt =>
-    /^urn:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})$/i.test(xt)
-    || /^urn:btmh:1220[a-f0-9]{64}$/i.test(xt)
-  );
+  let primaryBtih = null;
+  for (const xt of xtValues) {
+    const lower = xt.toLowerCase();
+    if (lower.startsWith("urn:btih:")) {
+      const rawHash = lower.slice(9).trim();
+      const canonical = /^[a-f0-9]{40}$/.test(rawHash)
+        ? rawHash
+        : decodeMagnetBase32ToHex(rawHash);
+      if (!canonical) {
+        return false;
+      }
+      if (primaryBtih !== null && primaryBtih !== canonical) {
+        return false;
+      }
+      primaryBtih = canonical;
+    } else if (lower.startsWith("urn:btmh:")) {
+      if (!/^urn:btmh:1220[a-f0-9]{64}$/.test(lower)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return primaryBtih !== null;
 }
 
 function normalizeURL(rawURL, { trimTextDecorations = false } = {}) {
@@ -851,6 +918,9 @@ function handleMediaDocumentIdentityPort(port) {
           session.pendingUnboundRequests.length = 0;
           bindMediaDiscoveryDocument(session, documentId, frameId, windowId);
         }
+        if (session.snapshotSettled && !chrome.webRequest?.onBeforeSendHeaders) {
+          finishMediaDiscoverySession(session);
+        }
       }
     }
 
@@ -1102,6 +1172,10 @@ function finishMediaDiscoverySession(session) {
   if (session.timer !== null) {
     clearTimeout(session.timer);
     session.timer = null;
+  }
+  if (session.identityWaitTimer !== null && session.identityWaitTimer !== undefined) {
+    clearTimeout(session.identityWaitTimer);
+    session.identityWaitTimer = null;
   }
   if (activeMediaDiscoverySessions.get(session.tabId) === session) {
     activeMediaDiscoverySessions.delete(session.tabId);
@@ -1522,6 +1596,8 @@ function startMediaDiscoverySession(options = {}) {
     documentId: null,
     documentIdSupported: null,
     contentDocumentBound: false,
+    snapshotSettled: false,
+    identityWaitTimer: null,
     documentIds: new Set(),
     pendingSnapshotURLs: [],
     pendingUnboundRequests: [],
@@ -1574,6 +1650,7 @@ function startMediaDiscoverySession(options = {}) {
     }
     session.targetDocumentToken = snapshot.documentToken || null;
     session.pendingSnapshotURLs = Array.isArray(snapshot.entries) ? snapshot.entries : snapshot.urls;
+    session.snapshotSettled = true;
     // In browsers where content_scripts / webRequest are stripped (e.g. Safari
     // MV3 preview) or on pre-existing tabs without an injected content script,
     // an executeScript frame-0 URL match binds the initiating document so
@@ -1586,19 +1663,50 @@ function startMediaDiscoverySession(options = {}) {
         session.documentIdSupported = true;
         session.pendingUnboundRequests.length = 0;
         bindMediaDiscoveryDocument(session, snapshot.injectedDocumentId, 0, session.windowId);
-      } else if (!session.contentDocumentBound && !chrome.webRequest?.onBeforeSendHeaders) {
+      } else if (!session.contentDocumentBound) {
+        // Firefox 140-152 lacks InjectionResult.documentId on executeScript
+        // results even though webRequest is available, and Safari MV3 strips
+        // content_scripts/webRequest. Fall back to tab-level binding when the
+        // injected frame-0 URL matches the initiating page.
         bindMediaDiscoveryTabFallback(session, 0, session.windowId);
       } else if (session.contentDocumentBound) {
         drainPendingSnapshotEntries(session);
       }
+      if (!chrome.webRequest?.onBeforeSendHeaders) {
+        finishMediaDiscoverySession(session);
+      }
       return;
     }
-    if (!session.contentDocumentBound) return;
+    if (!session.contentDocumentBound) {
+      if (!chrome.webRequest?.onBeforeSendHeaders) {
+        if (snapshot.contentScriptUnavailable
+          || (session.targetFrameId !== null && !snapshot.documentToken)) {
+          finishMediaDiscoverySession(session);
+        } else if (session.identityWaitTimer === null) {
+          // Content script responded before its async document-identity port
+          // message arrived; wait briefly for identity binding so snapshot
+          // manifests are drained instead of dropped.
+          session.identityWaitTimer = setTimeout(() => {
+            session.identityWaitTimer = null;
+            if (!session.closed) {
+              finishMediaDiscoverySession(session);
+            }
+          }, 1000);
+        }
+      }
+      return;
+    }
     drainPendingSnapshotEntries(session);
+    if (!chrome.webRequest?.onBeforeSendHeaders) {
+      finishMediaDiscoverySession(session);
+    }
   }).catch(() => {
     // A restricted page or an unavailable content script only removes the
     // snapshot source. The bounded webRequest session and page fallback remain
     // usable without retrying or injecting code.
+    if (!chrome.webRequest?.onBeforeSendHeaders && !session.closed) {
+      finishMediaDiscoverySession(session);
+    }
   });
 
   return session;
@@ -1904,12 +2012,26 @@ function notifyNoSelectedLinks() {
 
 const launchOriginTabByLaunchTabId = new Map();
 
-async function createLaunchTab() {
+async function createLaunchTab(origin = {}) {
   creatingLaunchTabCount += 1;
   try {
     let openerTabId = null;
-    let openerWindowId = null;
-    if (chrome.tabs?.query) {
+    const requestedTabId = mediaDiscoveryTabId(origin?.tabId);
+    const requestedWindowId = mediaDiscoveryWindowId(origin?.windowId);
+    let openerWindowId = requestedWindowId;
+    if (requestedTabId !== null && !activeLaunchTabIds.has(requestedTabId)) {
+      openerTabId = requestedTabId;
+      if (openerWindowId === null && chrome.tabs?.get) {
+        const tabResult = await callExtensionApi(chrome.tabs, "get", [requestedTabId])
+          .catch(() => ({ ok: false }));
+        if (tabResult.ok) {
+          openerWindowId = mediaDiscoveryWindowId(tabResult.value?.windowId);
+        } else {
+          openerTabId = null;
+        }
+      }
+    }
+    if (openerTabId === null && chrome.tabs?.query) {
       const activeResult = await callExtensionApi(chrome.tabs, "query", [{
         active: true,
         currentWindow: true
@@ -1924,12 +2046,15 @@ async function createLaunchTab() {
         openerWindowId = candidateWindowId;
       }
     }
-    const createProps = openerTabId !== null
+    const createProps = openerTabId !== null && openerWindowId !== null
       ? { url: LAUNCH_URL, active: true, openerTabId, windowId: openerWindowId }
+      : openerWindowId !== null
+      ? { url: LAUNCH_URL, active: true, windowId: openerWindowId }
       : { url: LAUNCH_URL, active: true };
     let result = await callExtensionApi(chrome.tabs, "create", [createProps]);
-    if (!result.ok && openerTabId !== null) {
+    if (!result.ok && (openerTabId !== null || openerWindowId !== null)) {
       openerTabId = null;
+      openerWindowId = null;
       result = await callExtensionApi(chrome.tabs, "create", [{ url: LAUNCH_URL, active: true }]);
     }
     const tabId = result.ok ? mediaDiscoveryTabId(result.value?.id) : null;
@@ -2671,6 +2796,8 @@ function enqueueLaunchDelivery(token, payload, requiredProtocolVersion, options 
       onLegacyMediaFallback: options.onLegacyMediaFallback,
       deadline: Date.now() + LAUNCH_TIMEOUT_MS,
       onRequestMayHaveBeenSent: options.onRequestMayHaveBeenSent,
+      originTabId: mediaDiscoveryTabId(options.tabId),
+      originWindowId: mediaDiscoveryWindowId(options.windowId),
       resolve
     };
 
@@ -2713,7 +2840,12 @@ async function runLaunchSession(session) {
   let launchError = null;
 
   try {
-    tabId = await createLaunchTab();
+    const firstOrigin = session.entries.find(entry => entry.originTabId !== null || entry.originWindowId !== null);
+    tabId = await createLaunchTab(
+      firstOrigin
+        ? { tabId: firstOrigin.originTabId, windowId: firstOrigin.originWindowId }
+        : undefined
+    );
     if (tabId === null) {
       throw new Error("Firelink protocol is not registered");
     }
@@ -2945,7 +3077,45 @@ async function resolveCookieStoreId(options = {}) {
     const incognitoStores = result.value.filter(store =>
       store?.incognito && typeof store.id === "string" && store.id
     );
-    return incognitoStores.length === 1 ? incognitoStores[0].id : null;
+    if (incognitoStores.length === 1) {
+      return incognitoStores[0].id;
+    }
+    // Chromium CookieStore objects only expose { id, tabIds } without a
+    // boolean `.incognito` flag. Infer the incognito store by matching store
+    // tabIds against chrome.tabs.query() incognito flags.
+    if (
+      incognitoStores.length === 0
+      && typeof chrome.tabs?.query === "function"
+      && result.value.some(store => Array.isArray(store?.tabIds))
+    ) {
+      const tabsResult = await callExtensionApi(chrome.tabs, "query", [{}]);
+      if (tabsResult.ok && Array.isArray(tabsResult.value)) {
+        const incognitoTabIds = new Set();
+        const regularTabIds = new Set();
+        for (const tab of tabsResult.value) {
+          if (!Number.isSafeInteger(tab?.id) || tab.id < 0) continue;
+          if (tab.incognito === true) {
+            incognitoTabIds.add(tab.id);
+          } else if (tab.incognito === false) {
+            regularTabIds.add(tab.id);
+          }
+        }
+        if (incognitoTabIds.size > 0) {
+          const inferredIncognitoStores = result.value.filter(store =>
+            typeof store?.id === "string"
+            && store.id
+            && store.incognito !== false
+            && Array.isArray(store.tabIds)
+            && store.tabIds.some(tabId => incognitoTabIds.has(tabId))
+            && !store.tabIds.some(tabId => regularTabIds.has(tabId))
+          );
+          if (inferredIncognitoStores.length === 1) {
+            return inferredIncognitoStores[0].id;
+          }
+        }
+      }
+    }
+    return null;
   } catch (error) {
     return null;
   }
@@ -4305,6 +4475,8 @@ async function performMediaFetchForTab(tab, options = {}) {
   try {
     accepted = await sendToFirelink([mediaTarget.url], mediaTarget.referer, {
       allowProtocolFallback: true,
+      tabId: handoffTab?.id,
+      windowId: handoffTab?.windowId,
       cookieStoreId: handoffTab?.cookieStoreId,
       incognito: handoffTab?.incognito === true,
       // yt-dlp handles media cookies through Firelink's configured browser
@@ -4423,6 +4595,17 @@ async function openAutomaticMagnetFallback(url, sender, openInNewTab = false) {
 async function captureAutomaticTorrent(request, sender) {
   const browserLocalTorrent = request?.browserLocalTorrent === true;
   const url = normalizeURL(request?.url || request?.href);
+  // Platforms without chrome.downloads (e.g., Safari MV3) hide the automatic
+  // capture toggle and must not intercept clicks into Firelink after
+  // context-menu injection, while still preserving magnet fallback navigation
+  // since content.js prevented the default click before awaiting this message.
+  if (!chrome.downloads?.onCreated) {
+    if (!browserLocalTorrent && url && isMagnetURL(url)) {
+      const fallback = await openAutomaticMagnetFallback(url, sender, request?.openInNewTab === true);
+      return { intercepted: fallback, fallback, ambiguous: false };
+    }
+    return { intercepted: false, ambiguous: false };
+  }
   const referer = typeof sender?.tab?.url === "string" ? sender.tab.url : "";
   if (browserLocalTorrent) {
     const sourceURL = normalizePageMediaURL(request?.sourceURL || request?.sourceUrl)
