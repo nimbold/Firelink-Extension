@@ -16,11 +16,11 @@
 
 Firelink Companion sends browser downloads, selected links, media pages, magnet links, and torrent metadata to the native [Firelink](https://github.com/nimbold/Firelink) app.
 
-Captured links open Firelink's Add window first. You can review them before starting or queuing a download.
+Captured links open Firelink's Add window first (or start automatically when enabled in Firelink). You can review them before starting or queuing a download.
 
 ## Status
 
-Firelink Companion `2.2.9` is paired with [Firelink `1.6.2`](https://github.com/nimbold/Firelink/releases/tag/v1.6.2).
+Firelink Companion `2.2.10` is paired with [Firelink `1.6.3`](https://github.com/nimbold/Firelink/releases/tag/v1.6.3).
 
 Use the [latest Companion release](https://github.com/nimbold/Firelink-Extension/releases/latest) with the [latest Firelink release](https://github.com/nimbold/Firelink/releases/latest).
 
@@ -52,11 +52,12 @@ After installation:
 ## Features
 
 - ⬇️ **Download capture** sends new browser downloads to Firelink for review. The browser keeps the download until Firelink confirms receipt.
+- 🎯 **Capture rules** let you filter automatic captures by minimum file size, file extensions, or source domains from the Options page.
 - 🧲 **BitTorrent handoff** supports magnet links, remote `.torrent` files, and browser-local Torrent attachments. Pending Torrent captures stay paused while Firelink confirms receipt.
 - 🔗 **Batch links** from a page selection and optionally group them in a folder named after the page.
 - 🎬 **Fetch media** from the popup or context menu. Open a media page for review or send a direct HLS, DASH, or Smooth Streaming link.
 - 🔒 **Local pairing** signs requests and verifies the desktop app before handing off a download.
-- 🎨 **Popup themes** include System, Light, Dark, Dracula, and Nord. The popup and context menus follow the selected language, with RTL support for Hebrew and Persian.
+- 🎨 **Popup & Options themes** include System, Light, Dark, Dracula, and Nord. The popup, Options page, and context menus follow the selected language, with RTL support for Hebrew and Persian.
 - 🧩 **Manifest V3** supports Firefox, Edge, Chromium browsers, and a macOS Safari preview.
 
 **Fetch media** sends the page right away. On browsers that provide document identity, Companion can watch that tab for up to eight seconds and send one matching stream to the same Add window. Direct links go straight to Firelink.

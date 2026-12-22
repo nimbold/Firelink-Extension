@@ -1,7 +1,7 @@
 {
   "name": "firelink-companion",
   "private": true,
-  "version": "2.2.9",
+  "version": "2.2.10",
   "scripts": {
     "build": "node scripts/package-extension.js",
     "build:safari": "node scripts/package-extension.js --safari-preview",

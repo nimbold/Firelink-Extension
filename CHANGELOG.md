@@ -2,6 +2,30 @@
 
 All notable changes to Firelink Companion will be documented in this file.
 
+## [2.2.10] - 2026-12-22
+
+This patch release adds opt-in download capture rules with a dedicated Options page, clearer desktop connection statuses in the popup, and stronger magnet validation and Safari handoffs.
+
+### New features
+
+- **Opt-in download capture rules and Options page** (addressing [#4](https://github.com/nimbold/Firelink-Extension/issues/4))
+  - Filter automatic browser download capture by minimum file size, file extensions, and source domains (including subdomains) using OR matching, or keep capturing all downloads.
+  - Manage capture rules and per-site exclusions from a dedicated Options page with all 5 themes, 6 languages, and RTL support, reachable directly from the popup.
+  - Evaluate rules across download creation, filename/size settling, and Torrent or magnet link capture while keeping per-site exclusions and manual right-click handoffs working as expected.
+
+### Improvements
+
+- **Clearer popup status indicators:** Distinguish when Firelink is still starting up (`HTTP 503`) or needs an update (`HTTP 426`) instead of showing a generic offline message.
+
+### Fixes
+
+- **Stricter magnet link validation:** Validate Base32 BitTorrent info-hashes and reject trailing URL fragments to match Firelink desktop rules.
+- **More reliable Safari discovery and browser handoffs:** Stabilize Safari MV3 media discovery and magnet click fallbacks, isolate private and regular cookie stores per tab, and open protocol launch tabs reliably inside valid browser windows.
+
+### Compatibility
+
+- Pair Companion `2.2.10` with [Firelink `1.6.3`](https://github.com/nimbold/Firelink/releases/tag/v1.6.3) from the [Firelink repository](https://github.com/nimbold/Firelink).
+
 ## [2.2.9] - 2026-12-20
 
 This patch release strengthens media discovery across embedded frames and shadow DOM pages, keeps private browsing cookies isolated to the initiating tab, and clarifies startup retry notices.
