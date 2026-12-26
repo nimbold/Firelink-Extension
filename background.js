@@ -168,11 +168,21 @@ function callExtensionApi(target, methodName, args = []) {
   });
 }
 
+const inFlightContextMenuHandoffs = new Set();
+
 const sendContextMenuHandoff = (urls, referer, options) => {
+  const dedupKey = `${options?.tabId ?? "none"}\0${referer || ""}\0${Array.isArray(urls) ? urls.join("\n") : ""}`;
+  if (inFlightContextMenuHandoffs.has(dedupKey)) {
+    return;
+  }
+  inFlightContextMenuHandoffs.add(dedupKey);
   const keepAlivePort = connectMediaDiscoveryKeepAlive(options?.tabId);
   void sendToFirelink(urls, referer, options)
     .catch(error => reportContextMenuHandoffFailure("context-menu", error))
-    .finally(() => releaseMediaDiscoveryKeepAlive(keepAlivePort));
+    .finally(() => {
+      inFlightContextMenuHandoffs.delete(dedupKey);
+      releaseMediaDiscoveryKeepAlive(keepAlivePort);
+    });
 };
 
 const settingsLoaded = new Promise(resolve => {
@@ -1013,24 +1023,24 @@ function createMediaDiscoveryCandidate(rawURL, options = {}) {
 
 function compareMediaDiscoveryCandidates(left, right) {
   // Never let a subtitle, caption, audio-only, or ad sub-playlist outrank a
-  // normal video/master manifest. Within normal manifests, rank newer
-  // observations first (frame depth and manifest type do not identify the
-  // primary stream reliably). For same-timestamp snapshot entries (returned in
-  // resource load order), prefer likely master playlists and earlier entries
-  // because master.m3u8 loads before child variant playlists.
+  // normal video/master manifest. Within normal manifests, prefer likely
+  // master playlists over single-variant child playlists (which lack quality
+  // selection and can be video-only on separated CMAF/HLS streams). Among
+  // peers of equal priority/master class, rank newer observations first; for
+  // same-timestamp snapshot entries, preserve earlier resource load order.
   const leftPriority = left.priority ?? 2;
   const rightPriority = right.priority ?? 2;
   if (leftPriority !== rightPriority) {
     return rightPriority - leftPriority;
+  }
+  if (Boolean(left.likelyMaster) !== Boolean(right.likelyMaster)) {
+    return left.likelyMaster ? -1 : 1;
   }
   if (left.observedAt !== right.observedAt) {
     return right.observedAt - left.observedAt;
   }
   if (left.fromSnapshot !== right.fromSnapshot) return left.fromSnapshot ? 1 : -1;
   if (left.fromSnapshot) {
-    if (Boolean(left.likelyMaster) !== Boolean(right.likelyMaster)) {
-      return left.likelyMaster ? -1 : 1;
-    }
     return left.sequence - right.sequence;
   }
   return right.sequence - left.sequence;
@@ -1092,7 +1102,8 @@ function recordObservedMediaCandidate(session, candidate) {
   });
   if (bucket.map.size > RECENT_OBSERVED_MEDIA_MAX_PER_TAB) {
     const sorted = Array.from(bucket.map.values()).sort((left, right) => {
-      if (left.priority !== right.priority) return left.priority - right.priority;
+      if (left.priority !== right.priority) return right.priority - left.priority;
+      if (Boolean(left.master) !== Boolean(right.master)) return left.master ? -1 : 1;
       return right.sequence - left.sequence;
     });
     bucket.map = new Map(
@@ -1114,7 +1125,8 @@ function getObservedMediaStreamsForTab(tabId, pageUrl) {
   }
   return Array.from(bucket.map.values())
     .sort((left, right) => {
-      if (left.priority !== right.priority) return left.priority - right.priority;
+      if (left.priority !== right.priority) return right.priority - left.priority;
+      if (Boolean(left.master) !== Boolean(right.master)) return left.master ? -1 : 1;
       return right.sequence - left.sequence;
     })
     .map(item => ({
@@ -1223,7 +1235,9 @@ async function sendMediaDiscoveryUpdate(session, candidate) {
         func: () => location.href
       }]);
       const top = check.ok && check.value?.find(frame => frame.frameId === 0);
-      if (!top || top.documentId !== expectedDocId || normalizePageMediaURL(top.result) !== session.canonicalURL) {
+      if (!top
+        || (!session.injectedIdentityUrlOnly && top.documentId !== expectedDocId)
+        || normalizePageMediaURL(top.result) !== session.canonicalURL) {
         return false;
       }
     }
@@ -1237,6 +1251,19 @@ async function sendMediaDiscoveryUpdate(session, candidate) {
 
   const selectedFrameStillCurrent = async () => {
     if (session.targetFrameId === null) return true;
+    if (session.targetInjectedIdentity) {
+      if (typeof chrome.scripting?.executeScript !== "function") return false;
+      const check = await callExtensionApi(chrome.scripting, "executeScript", [{
+        target: { tabId: session.tabId, frameIds: [session.targetFrameId] },
+        func: () => location.href
+      }]);
+      const frame = check.ok && check.value?.find(entry => entry.frameId === session.targetFrameId);
+      if (!frame || normalizePageMediaURL(frame.result) !== session.fallbackURL) return false;
+      if (session.targetDocumentId && frame.documentId && frame.documentId !== session.targetDocumentId) {
+        return false;
+      }
+      return true;
+    }
     if (!session.targetDocumentToken) return false;
     const snapshot = await requestSelectedMediaFrame(session.tabId, session.targetFrameId, session.fallbackURL);
     return snapshot?.documentToken === session.targetDocumentToken;
@@ -1393,18 +1420,39 @@ function observeMediaRequest(details) {
   const frameId = mediaDiscoveryFrameId(details?.frameId);
   const documentId = mediaDiscoveryDocumentId(details?.documentId);
   const frameURL = normalizePageMediaURL(details?.documentUrl);
-  if (session.targetFrameId !== null && frameId === session.targetFrameId
-    && (!session.targetDocumentToken
-      || (frameURL && frameURL !== session.fallbackURL)
-      || (documentId ? documentId !== session.targetDocumentId : frameURL !== session.fallbackURL))) {
-    return;
-  }
   const candidate = createMediaDiscoveryCandidate(details.url, {
     frameId,
     headers: details.requestHeaders,
     referer: rawMediaHeaderValue(details.requestHeaders, "referer"),
     fallbackReferer: session.fallbackReferer
   });
+  if (session.targetFrameId !== null && frameId === session.targetFrameId) {
+    if (!session.snapshotSettled) {
+      if (candidate
+        && candidate.url !== session.fallbackURL
+        && Array.isArray(session.pendingTargetFrameRequests)
+        && session.pendingTargetFrameRequests.length < MEDIA_DISCOVERY_MAX_CANDIDATES) {
+        session.pendingTargetFrameRequests.push({
+          frameId,
+          documentId,
+          parentDocumentId: mediaDiscoveryDocumentId(details?.parentDocumentId),
+          frameURL,
+          requestWindowId,
+          candidate
+        });
+      }
+      return;
+    }
+    const targetAuthorized = Boolean(session.targetDocumentToken || session.targetInjectedIdentity);
+    const targetDocMatches = documentId
+      ? (session.targetDocumentId ? documentId === session.targetDocumentId : (session.targetInjectedIdentity && frameURL === session.fallbackURL))
+      : frameURL === session.fallbackURL;
+    if (!targetAuthorized
+      || (frameURL && frameURL !== session.fallbackURL)
+      || !targetDocMatches) {
+      return;
+    }
+  }
   if (!documentId) {
     if (session.documentIdSupported === true) {
       // Browser supports documentId; ignore unbound background/SW requests.
@@ -1501,13 +1549,54 @@ async function requestSelectedMediaFrame(tabId, frameId, fallbackURL, nonce) {
   return { ...normalizeMediaSnapshot(result.value), documentToken };
 }
 
+function collectMediaSnapshotInPage(limit) {
+  const urls = [];
+  const seen = new Set();
+  const hasManifestHint = value => {
+    const lower = value.toLowerCase();
+    return lower.includes(".m3u8") || lower.includes(".mpd") || lower.includes(".ism");
+  };
+  const addResolved = raw => {
+    if (typeof raw !== "string" || !raw) return;
+    try {
+      const resolved = new URL(raw, document.baseURI).href;
+      if (resolved.length <= 16384 && hasManifestHint(resolved) && !seen.has(resolved)) {
+        seen.add(resolved);
+        urls.push(resolved);
+      }
+    } catch {
+      // Ignore invalid URLs.
+    }
+  };
+  if (typeof performance?.getEntriesByType === "function") {
+    for (const entry of performance.getEntriesByType("resource")) {
+      if (urls.length >= limit) break;
+      if (entry?.name) addResolved(entry.name);
+    }
+  }
+  const roots = [document];
+  const visited = new Set([document]);
+  for (let index = 0; index < roots.length && urls.length < limit; index += 1) {
+    const root = roots[index];
+    for (const el of root.querySelectorAll("video, audio, source")) {
+      if (urls.length >= limit) break;
+      addResolved(el.currentSrc || el.src || el.getAttribute("src") || "");
+    }
+    if (roots.length >= 64 || urls.length >= limit) continue;
+    for (const el of root.querySelectorAll("*")) {
+      if (roots.length >= 64) break;
+      if (el.shadowRoot && !visited.has(el.shadowRoot)) {
+        visited.add(el.shadowRoot);
+        roots.push(el.shadowRoot);
+      }
+    }
+  }
+  return { frameURL: location.href, urls };
+}
+
 async function requestMediaSnapshot(tabId, nonce, targetFrameId, fallbackURL) {
   if (mediaDiscoveryTabId(tabId) === null || !chrome.tabs?.sendMessage) {
     return { urls: [] };
-  }
-
-  if (targetFrameId === 0) {
-    return await requestSelectedMediaFrame(tabId, 0, fallbackURL, nonce) || { urls: [] };
   }
 
   const collectedEntries = [];
@@ -1520,14 +1609,64 @@ async function requestMediaSnapshot(tabId, nonce, targetFrameId, fallbackURL) {
     seenEntries.add(url);
     collectedEntries.push({ url, frameId, referer });
   };
+
+  if (targetFrameId !== null) {
+    if (targetFrameId > 0) {
+      await callExtensionApi(chrome.tabs, "sendMessage", [
+        tabId,
+        { action: MEDIA_SNAPSHOT_MESSAGE_ACTION, nonce },
+        { frameId: 0 }
+      ]);
+    }
+    const selected = await requestSelectedMediaFrame(tabId, targetFrameId, fallbackURL, nonce);
+    if (selected) {
+      return selected;
+    }
+    if (typeof chrome.scripting?.executeScript === "function") {
+      try {
+        const frameIds = targetFrameId === 0 ? [0] : [0, targetFrameId];
+        const injected = await callExtensionApi(chrome.scripting, "executeScript", [{
+          target: { tabId, frameIds },
+          args: [MEDIA_DISCOVERY_MAX_CANDIDATES],
+          func: collectMediaSnapshotInPage
+        }]);
+        if (injected.ok && Array.isArray(injected.value)) {
+          const top = injected.value.find(frame => frame?.frameId === 0);
+          const target = injected.value.find(frame => frame?.frameId === targetFrameId);
+          const executeScriptTopURL = normalizePageMediaURL(top?.result?.frameURL);
+          const injectedDocumentId = mediaDiscoveryDocumentId(top?.documentId);
+          const executeScriptTargetURL = normalizePageMediaURL(target?.result?.frameURL);
+          const injectedTargetDocumentId = mediaDiscoveryDocumentId(target?.documentId);
+          if (executeScriptTargetURL && executeScriptTargetURL === fallbackURL) {
+            const rawURLs = Array.isArray(target?.result) ? target.result : target?.result?.urls;
+            if (Array.isArray(rawURLs)) {
+              for (const url of normalizeMediaSnapshot(rawURLs).urls) {
+                pushEntry(url, targetFrameId, executeScriptTargetURL);
+              }
+            }
+            return {
+              urls: collectedEntries.map(entry => entry.url),
+              entries: collectedEntries,
+              executeScriptTopURL,
+              injectedDocumentId,
+              executeScriptTargetURL,
+              injectedTargetDocumentId,
+              contentScriptUnavailable: true
+            };
+          }
+        }
+      } catch {
+        // Restricted frame or missing scripting permission falls back cleanly.
+      }
+    }
+    return { urls: [], contentScriptUnavailable: true };
+  }
+
   const topResult = await callExtensionApi(chrome.tabs, "sendMessage", [
     tabId,
     { action: MEDIA_SNAPSHOT_MESSAGE_ACTION, nonce },
     { frameId: 0 }
   ]);
-  if (targetFrameId !== null) {
-    return await requestSelectedMediaFrame(tabId, targetFrameId, fallbackURL, nonce) || { urls: [] };
-  }
   if (topResult.ok) {
     for (const url of normalizeMediaSnapshot(topResult.value).urls) {
       pushEntry(url, 0, null);
@@ -1536,62 +1675,25 @@ async function requestMediaSnapshot(tabId, nonce, targetFrameId, fallbackURL) {
 
   let executeScriptTopURL = null;
   let injectedDocumentId = null;
+  const injectedFrameDocumentIds = [];
   if (typeof chrome.scripting?.executeScript === "function") {
     try {
       const injected = await callExtensionApi(chrome.scripting, "executeScript", [{
         target: { tabId, allFrames: true },
         args: [MEDIA_DISCOVERY_MAX_CANDIDATES],
-        func: limit => {
-          const urls = [];
-          const seen = new Set();
-          const hasManifestHint = value => {
-            const lower = value.toLowerCase();
-            return lower.includes(".m3u8") || lower.includes(".mpd") || lower.includes(".ism");
-          };
-          const addResolved = raw => {
-            if (typeof raw !== "string" || !raw) return;
-            try {
-              const resolved = new URL(raw, document.baseURI).href;
-              if (resolved.length <= 16384 && hasManifestHint(resolved) && !seen.has(resolved)) {
-                seen.add(resolved);
-                urls.push(resolved);
-              }
-            } catch {
-              // Ignore invalid URLs.
-            }
-          };
-          if (typeof performance?.getEntriesByType === "function") {
-            for (const entry of performance.getEntriesByType("resource")) {
-              if (urls.length >= limit) break;
-              if (entry?.name) addResolved(entry.name);
-            }
-          }
-          const roots = [document];
-          const visited = new Set([document]);
-          for (let index = 0; index < roots.length && urls.length < limit; index += 1) {
-            const root = roots[index];
-            for (const el of root.querySelectorAll("video, audio, source")) {
-              if (urls.length >= limit) break;
-              addResolved(el.currentSrc || el.src || el.getAttribute("src") || "");
-            }
-            if (roots.length >= 64 || urls.length >= limit) continue;
-            for (const el of root.querySelectorAll("*")) {
-              if (roots.length >= 64) break;
-              if (el.shadowRoot && !visited.has(el.shadowRoot)) {
-                visited.add(el.shadowRoot);
-                roots.push(el.shadowRoot);
-              }
-            }
-          }
-          return { frameURL: location.href, urls };
-        }
+        func: collectMediaSnapshotInPage
       }]);
       if (injected.ok && Array.isArray(injected.value)) {
         const top = injected.value.find(frame => frame?.frameId === 0);
         executeScriptTopURL = normalizePageMediaURL(top?.result?.frameURL);
         injectedDocumentId = mediaDiscoveryDocumentId(top?.documentId);
         for (const frameResult of injected.value) {
-          if (!executeScriptTopURL || collectedEntries.length >= MEDIA_DISCOVERY_MAX_CANDIDATES) break;
+          if (!executeScriptTopURL) break;
+          const frameDocId = mediaDiscoveryDocumentId(frameResult?.documentId);
+          if (frameDocId && injectedFrameDocumentIds.length < MEDIA_DISCOVERY_MAX_DOCUMENTS) {
+            injectedFrameDocumentIds.push(frameDocId);
+          }
+          if (collectedEntries.length >= MEDIA_DISCOVERY_MAX_CANDIDATES) continue;
           const frameId = mediaDiscoveryFrameId(frameResult?.frameId);
           if (frameId === null) continue;
           const resultValue = frameResult?.result;
@@ -1615,6 +1717,7 @@ async function requestMediaSnapshot(tabId, nonce, targetFrameId, fallbackURL) {
     entries: collectedEntries,
     executeScriptTopURL,
     injectedDocumentId,
+    injectedFrameDocumentIds,
     contentScriptUnavailable: !topResult.ok || !topResult.value
   };
 }
@@ -1721,6 +1824,9 @@ function startMediaDiscoverySession(options = {}) {
     targetFrameId,
     targetDocumentId: null,
     targetDocumentToken: null,
+    targetInjectedIdentity: false,
+    injectedIdentity: false,
+    injectedIdentityUrlOnly: false,
     fallbackReferer: normalizeObservedMediaReferer(options.fallbackReferer, fallbackURL),
     startedAt,
     expiresAt: startedAt + MEDIA_DISCOVERY_SESSION_MS,
@@ -1735,6 +1841,7 @@ function startMediaDiscoverySession(options = {}) {
     pendingSnapshotURLs: [],
     pendingUnboundRequests: [],
     pendingDocumentRequests: [],
+    pendingTargetFrameRequests: [],
     candidates: new Map(),
     closed: false,
     invalidated: false,
@@ -1784,10 +1891,86 @@ function startMediaDiscoverySession(options = {}) {
     session.targetDocumentToken = snapshot.documentToken || null;
     session.pendingSnapshotURLs = Array.isArray(snapshot.entries) ? snapshot.entries : snapshot.urls;
     session.snapshotSettled = true;
+    const drainPendingTargetFrameRequests = () => {
+      const queued = session.pendingTargetFrameRequests.splice(0);
+      for (const item of queued) {
+        const targetDocMatches = item.documentId
+          ? (session.targetDocumentId
+            ? item.documentId === session.targetDocumentId
+            : (session.targetInjectedIdentity && item.frameURL === session.fallbackURL))
+          : item.frameURL === session.fallbackURL;
+        if ((item.frameURL && item.frameURL !== session.fallbackURL) || !targetDocMatches) {
+          continue;
+        }
+        if (item.documentId) {
+          session.documentIdSupported = true;
+          session.pendingUnboundRequests.length = 0;
+          if (!session.documentIds.has(item.documentId)
+            && session.documentIds.size < MEDIA_DISCOVERY_MAX_DOCUMENTS) {
+            session.documentIds.add(item.documentId);
+          }
+        }
+        mergeMediaDiscoveryCandidate(session, item.candidate);
+      }
+    };
+    const seedInjectedFrameDocuments = () => {
+      if (!Array.isArray(snapshot.injectedFrameDocumentIds)
+        || snapshot.injectedFrameDocumentIds.length === 0
+        || snapshot.executeScriptTopURL !== session.canonicalURL) {
+        return;
+      }
+      if (snapshot.injectedDocumentId && session.documentId
+        && snapshot.injectedDocumentId !== session.documentId) {
+        return;
+      }
+      let added = false;
+      for (const frameDocId of snapshot.injectedFrameDocumentIds) {
+        if (session.documentIds.size >= MEDIA_DISCOVERY_MAX_DOCUMENTS) break;
+        if (!session.documentIds.has(frameDocId)) {
+          session.documentIds.add(frameDocId);
+          added = true;
+        }
+      }
+      if (added) {
+        drainPendingDocumentRequests(session);
+      }
+    };
     // In browsers where content_scripts / webRequest are stripped (e.g. Safari
     // MV3 preview) or on pre-existing tabs without an injected content script,
-    // an executeScript frame-0 URL match binds the initiating document so
-    // snapshot discovery can still promote manifests safely.
+    // an executeScript URL match binds the initiating frame/document so
+    // snapshot and live discovery can still promote manifests safely.
+    if (snapshot.contentScriptUnavailable
+      && session.targetFrameId !== null
+      && snapshot.executeScriptTargetURL
+      && snapshot.executeScriptTargetURL === session.fallbackURL) {
+      session.targetInjectedIdentity = true;
+      if (snapshot.injectedTargetDocumentId) {
+        session.targetDocumentId = snapshot.injectedTargetDocumentId;
+        if (session.documentIds.size < MEDIA_DISCOVERY_MAX_DOCUMENTS) {
+          session.documentIds.add(snapshot.injectedTargetDocumentId);
+        }
+      }
+      if (snapshot.injectedDocumentId) {
+        session.injectedIdentity = true;
+        session.documentIdSupported = true;
+        session.pendingUnboundRequests.length = 0;
+        bindMediaDiscoveryDocument(session, snapshot.injectedDocumentId, 0, session.windowId);
+      } else if (snapshot.executeScriptTopURL === session.canonicalURL) {
+        if (session.contentDocumentBound) {
+          session.injectedIdentity = true;
+          session.injectedIdentityUrlOnly = true;
+          drainPendingSnapshotEntries(session);
+        } else {
+          bindMediaDiscoveryTabFallback(session, 0, session.windowId);
+        }
+      }
+      drainPendingTargetFrameRequests();
+      drainPendingDocumentRequests(session);
+      if (!chrome.webRequest?.onBeforeSendHeaders) {
+        finishMediaDiscoverySession(session);
+      }
+      return;
+    }
     if (snapshot.contentScriptUnavailable
       && snapshot.executeScriptTopURL
       && snapshot.executeScriptTopURL === session.canonicalURL) {
@@ -1796,6 +1979,7 @@ function startMediaDiscoverySession(options = {}) {
         session.documentIdSupported = true;
         session.pendingUnboundRequests.length = 0;
         bindMediaDiscoveryDocument(session, snapshot.injectedDocumentId, 0, session.windowId);
+        seedInjectedFrameDocuments();
       } else if (!session.contentDocumentBound) {
         // Firefox 140-152 lacks InjectionResult.documentId on executeScript
         // results even though webRequest is available, and Safari MV3 strips
@@ -1803,12 +1987,20 @@ function startMediaDiscoverySession(options = {}) {
         // injected frame-0 URL matches the initiating page.
         bindMediaDiscoveryTabFallback(session, 0, session.windowId);
       } else if (session.contentDocumentBound) {
+        // Pre-existing tab where webRequest already bound documentId before
+        // executeScript finished without returning InjectionResult.documentId:
+        // revalidate via executeScript URL check instead of nonexistent content.js.
+        session.injectedIdentity = true;
+        session.injectedIdentityUrlOnly = true;
         drainPendingSnapshotEntries(session);
       }
       if (!chrome.webRequest?.onBeforeSendHeaders) {
         finishMediaDiscoverySession(session);
       }
       return;
+    }
+    if (session.targetFrameId !== null && session.targetDocumentToken) {
+      drainPendingTargetFrameRequests();
     }
     if (!session.contentDocumentBound) {
       if (!chrome.webRequest?.onBeforeSendHeaders) {
@@ -1829,6 +2021,7 @@ function startMediaDiscoverySession(options = {}) {
       }
       return;
     }
+    seedInjectedFrameDocuments();
     drainPendingSnapshotEntries(session);
     if (!chrome.webRequest?.onBeforeSendHeaders) {
       finishMediaDiscoverySession(session);
@@ -2236,9 +2429,13 @@ async function closeLaunchTab(tabId) {
   launchOriginTabByLaunchTabId.delete(tabId);
   try {
     if (openerTabId !== null && chrome.tabs?.update && chrome.tabs?.get) {
-      const launchTabResult = await callExtensionApi(chrome.tabs, "get", [tabId]).catch(() => ({ ok: false }));
-      if (launchTabResult.ok && launchTabResult.value?.active === true) {
-        await callExtensionApi(chrome.tabs, "update", [openerTabId, { active: true }]).catch(() => {});
+      const hasOtherTabMediaDiscovery = Array.from(activeMediaDiscoverySessions.keys())
+        .some(activeTabId => activeTabId !== openerTabId);
+      if (!hasOtherTabMediaDiscovery) {
+        const launchTabResult = await callExtensionApi(chrome.tabs, "get", [tabId]).catch(() => ({ ok: false }));
+        if (launchTabResult.ok && launchTabResult.value?.active === true) {
+          await callExtensionApi(chrome.tabs, "update", [openerTabId, { active: true }]).catch(() => {});
+        }
       }
     }
     if (chrome.tabs?.remove) {

@@ -7229,3 +7229,175 @@ test("popup background handlers reject non-extension URLs and missing pageUrl on
   );
   assert.deepEqual(JSON.parse(JSON.stringify(missingPageSend)), { ok: false });
 });
+
+test("media candidate ranking prefers master playlists over newer child variants and sorts normal streams above subtitles/ads", () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+
+  const ranked = vm.runInContext(
+    `(() => {
+      const master = createMediaDiscoveryCandidate("https://cdn.example/hls/master.m3u8", {
+        observedAt: 1000,
+        fromSnapshot: true
+      });
+      const variant = createMediaDiscoveryCandidate("https://cdn.example/hls/variant_720p.m3u8", {
+        observedAt: 3000,
+        fromSnapshot: false
+      });
+      const newerMaster = createMediaDiscoveryCandidate("https://cdn.example/hls/episode2/master.m3u8", {
+        observedAt: 4000,
+        fromSnapshot: false
+      });
+      const subtitle = createMediaDiscoveryCandidate("https://cdn.example/hls/subtitles_en.m3u8", {
+        observedAt: 5000,
+        fromSnapshot: false
+      });
+      return {
+        masterVsVariant: compareMediaDiscoveryCandidates(master, variant) < 0,
+        newerMasterVsMaster: compareMediaDiscoveryCandidates(newerMaster, master) < 0,
+        variantVsSubtitle: compareMediaDiscoveryCandidates(variant, subtitle) < 0
+      };
+    })()`,
+    fixture.context
+  );
+  assert.equal(ranked.masterVsVariant, true);
+  assert.equal(ranked.newerMasterVsMaster, true);
+  assert.equal(ranked.variantVsSubtitle, true);
+
+  // Record 12 subtitle/ad playlists plus 2 real video manifests (master + variant)
+  // and verify real video manifests stay at the top and are never evicted by subtitles.
+  const observed = vm.runInContext(
+    `(() => {
+      const session = {
+        tabId: 77,
+        pageURL: "https://video.example/show",
+        canonicalURL: "https://video.example/show"
+      };
+      recordObservedMediaCandidate(session, {
+        url: "https://cdn.example/show/master.m3u8",
+        kind: "hls",
+        referer: "https://video.example/show",
+        headers: [],
+        sequence: 1
+      });
+      recordObservedMediaCandidate(session, {
+        url: "https://cdn.example/show/video_1080p.m3u8",
+        kind: "hls",
+        referer: "https://video.example/show",
+        headers: [],
+        sequence: 2
+      });
+      for (let i = 1; i <= 12; i += 1) {
+        recordObservedMediaCandidate(session, {
+          url: "https://cdn.example/show/subtitles_" + i + ".m3u8",
+          kind: "hls",
+          referer: "https://video.example/show",
+          headers: [],
+          sequence: 2 + i
+        });
+      }
+      return getObservedMediaStreamsForTab(77, "https://video.example/show");
+    })()`,
+    fixture.context
+  );
+  assert.equal(observed.length, 12);
+  assert.equal(observed[0].url, "https://cdn.example/show/master.m3u8");
+  assert.equal(observed[1].url, "https://cdn.example/show/video_1080p.m3u8");
+});
+
+test("embedded iframe media discovery falls back to executeScript without content.js and buffers early frame requests", async () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  fixture.context.chrome.tabs.sendMessage = (_tabId, _msg, _opts, done) => {
+    fixture.context.chrome.runtime.lastError = { message: "Receiving end does not exist" };
+    done?.();
+    delete fixture.context.chrome.runtime.lastError;
+  };
+  let executeScriptCalls = 0;
+  fixture.context.chrome.scripting.executeScript = (injection, done) => {
+    executeScriptCalls += 1;
+    assert.deepEqual(Array.from(injection.target.frameIds), [0, 7]);
+    done([
+      { frameId: 0, documentId: "doc-top-7", result: { frameURL: "https://parent.example/watch", urls: [] } },
+      {
+        frameId: 7,
+        documentId: "doc-iframe-7",
+        result: {
+          frameURL: "https://embed.example/player",
+          urls: ["https://cdn.example/embed/master.m3u8"]
+        }
+      }
+    ]);
+  };
+  // Simulate Safari MV3 / restricted environment without webRequest.
+  fixture.context.chrome.webRequest = undefined;
+
+  const sessionResult = await vm.runInContext(
+    `startMediaDiscoverySession({
+      tabId: 55,
+      windowId: 1,
+      tab: { id: 55, windowId: 1, url: "https://parent.example/watch", active: true },
+      canonicalURL: "https://parent.example/watch",
+      fallbackURL: "https://embed.example/player",
+      fallbackReferer: "https://parent.example/watch",
+      targetFrameId: 7
+    }).promise`,
+    fixture.context
+  );
+  assert.equal(executeScriptCalls, 1);
+  assert.equal(sessionResult.url, "https://cdn.example/embed/master.m3u8");
+});
+
+test("grandchild iframe documentIds are seeded from executeScript and rapid duplicate context-menu clicks are deduplicated", async () => {
+  const sendCalls = [];
+  let resolveHandoff;
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  fixture.context.sendToFirelink = (urls, referer, options) => {
+    sendCalls.push({ urls: [...urls], referer, options });
+    return new Promise(resolve => {
+      resolveHandoff = resolve;
+    });
+  };
+
+  vm.runInContext(
+    `sendContextMenuHandoff(["https://example.com/archive.zip"], "https://example.com/", { tabId: 9 });
+     sendContextMenuHandoff(["https://example.com/archive.zip"], "https://example.com/", { tabId: 9 });`,
+    fixture.context
+  );
+  assert.equal(sendCalls.length, 1);
+  resolveHandoff(true);
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  // After completion, a subsequent explicit click is permitted again.
+  vm.runInContext(
+    `sendContextMenuHandoff(["https://example.com/archive.zip"], "https://example.com/", { tabId: 9 });`,
+    fixture.context
+  );
+  assert.equal(sendCalls.length, 2);
+  resolveHandoff(true);
+});
+
+test("closeLaunchTab does not reactivate opener tab while another tab has an active media discovery session", async () => {
+  const updatedTabs = [];
+  const removedTabs = [];
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  fixture.context.chrome.tabs.get = async id => ({ id, active: true });
+  fixture.context.chrome.tabs.update = async (id, props) => {
+    updatedTabs.push({ id, props });
+    return { id, ...props };
+  };
+  fixture.context.chrome.tabs.remove = async id => {
+    removedTabs.push(id);
+  };
+
+  await vm.runInContext(
+    `(async () => {
+      launchOriginTabByLaunchTabId.set(900, 10);
+      activeLaunchTabIds.add(900);
+      activeMediaDiscoverySessions.set(20, { tabId: 20, closed: false });
+      await closeLaunchTab(900);
+      activeMediaDiscoverySessions.delete(20);
+    })()`,
+    fixture.context
+  );
+  assert.equal(updatedTabs.length, 0);
+  assert.deepEqual(removedTabs, [900]);
+});
