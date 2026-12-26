@@ -87,6 +87,17 @@ document.addEventListener('DOMContentLoaded', () => {
   const pairingDesc = document.getElementById('pairing-desc');
   const fetchMediaBtn = document.getElementById('fetch-media-btn');
   const mediaStatus = document.getElementById('media-status');
+  const detectedStreamsSection = document.getElementById('detected-streams-section');
+  const detectedStreamsHeading = document.getElementById('detected-streams-heading');
+  const detectedStreamsList = document.getElementById('detected-streams-list');
+  const transfersCard = document.getElementById('transfers-card');
+  const transfersHeading = document.getElementById('transfers-heading');
+  const transfersSpeed = document.getElementById('transfers-speed');
+  const speedLimitPill = document.getElementById('speed-limit-pill');
+  const transfersList = document.getElementById('transfers-list');
+  const pauseAllBtn = document.getElementById('pause-all-btn');
+  const resumeAllBtn = document.getElementById('resume-all-btn');
+  const openAppBtn = document.getElementById('open-app-btn');
   const manifest = chrome.runtime.getManifest?.();
   const permissions = Array.isArray(manifest?.permissions) ? manifest.permissions : [];
   const hasDownloadCapture = !manifest || permissions.includes('downloads');
@@ -113,9 +124,14 @@ document.addEventListener('DOMContentLoaded', () => {
     activeTab: null,
     pairingExpanded: false,
     saveState: 'idle',
-    captureRules: captureRulesApi.normalizeCaptureRules()
+    captureRules: captureRulesApi.normalizeCaptureRules(),
+    desktopStatus: null,
+    observedStreams: [],
+    sentStreamUrls: new Set()
   };
   let saveResetTimer = null;
+  let statusPollTimer = null;
+  let statusRequestId = 0;
   let connectionRequestId = 0;
   let tokenSaveRequestId = 0;
   let tokenSaveMutation = Promise.resolve();
@@ -240,6 +256,291 @@ document.addEventListener('DOMContentLoaded', () => {
     renderMediaStatus();
     renderCaptureRulesSummary();
     renderPairing();
+    renderDesktopStatus();
+    renderObservedStreams();
+  };
+
+  const formatTransferSpeed = (bps) => {
+    if (!Number.isFinite(bps) || bps <= 0) return '';
+    if (bps >= 1024 * 1024 * 1024) return `↓ ${(bps / (1024 * 1024 * 1024)).toFixed(2)} GB/s`;
+    if (bps >= 1024 * 1024) return `↓ ${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+    if (bps >= 1024) return `↓ ${Math.round(bps / 1024)} KB/s`;
+    return `↓ ${Math.round(bps)} B/s`;
+  };
+
+  const formatStreamLabel = (rawUrl) => {
+    try {
+      const parsed = new URL(rawUrl);
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      return segments.length > 0 ? decodeURIComponent(segments[segments.length - 1]) : parsed.hostname;
+    } catch (error) {
+      return rawUrl;
+    }
+  };
+
+  const renderObservedStreams = () => {
+    if (!detectedStreamsSection || !detectedStreamsList) return;
+    const current = catalog();
+    if (detectedStreamsHeading) {
+      detectedStreamsHeading.textContent = current.detectedStreams || 'Detected streams';
+    }
+    if (!Array.isArray(state.observedStreams) || state.observedStreams.length === 0) {
+      detectedStreamsSection.hidden = true;
+      detectedStreamsList.replaceChildren();
+      return;
+    }
+    detectedStreamsSection.hidden = false;
+    const rows = state.observedStreams.slice(0, 5).map((stream) => {
+      const row = document.createElement('div');
+      row.className = 'stream-row';
+
+      const badge = document.createElement('span');
+      badge.className = 'stream-badge';
+      badge.textContent = (stream.kind || 'media').toUpperCase();
+
+      const label = document.createElement('span');
+      label.className = 'stream-label';
+      label.textContent = formatStreamLabel(stream.url);
+      label.title = stream.url;
+
+      const sendBtn = document.createElement('button');
+      sendBtn.type = 'button';
+      sendBtn.className = 'stream-send-btn';
+      const alreadySent = state.sentStreamUrls.has(stream.url);
+      sendBtn.disabled = alreadySent;
+      sendBtn.textContent = alreadySent
+        ? (current.streamSent || 'Sent')
+        : (current.sendStream || 'Send');
+      sendBtn.addEventListener('click', () => {
+        if (state.sentStreamUrls.has(stream.url)) return;
+        sendBtn.disabled = true;
+        void callBrowserApi(chrome.runtime, 'sendMessage', [{
+          action: 'sendObservedMediaStream',
+          tabId: state.activeTab?.id,
+          pageUrl: state.activeTab?.url,
+          url: stream.url
+        }]).then((result) => {
+          if (result.ok && result.value?.ok) {
+            state.sentStreamUrls.add(stream.url);
+            renderObservedStreams();
+          } else {
+            sendBtn.disabled = false;
+          }
+        });
+      });
+
+      row.appendChild(badge);
+      row.appendChild(label);
+      row.appendChild(sendBtn);
+      return row;
+    });
+    detectedStreamsList.replaceChildren(...rows);
+  };
+
+  const loadObservedStreams = (tab) => {
+    if (!detectedStreamsSection || !detectedStreamsList || !isMediaFetchableTab(tab)) {
+      state.observedStreams = [];
+      renderObservedStreams();
+      return;
+    }
+    void callBrowserApi(chrome.runtime, 'sendMessage', [{
+      action: 'getObservedMediaStreams',
+      tabId: tab.id,
+      pageUrl: tab.url
+    }]).then((result) => {
+      if (state.activeTab !== tab) return;
+      const streams = result.ok && Array.isArray(result.value?.streams)
+        ? result.value.streams
+        : [];
+      state.observedStreams = streams;
+      renderObservedStreams();
+    });
+  };
+
+  const renderDesktopStatus = () => {
+    if (!transfersCard || !transfersList) return;
+    const current = catalog();
+    const status = state.desktopStatus;
+    if (state.connection !== 'connected' || !status) {
+      transfersCard.hidden = true;
+      return;
+    }
+
+    transfersCard.hidden = false;
+    const activeCount = Number(status.activeCount) || 0;
+    const queuedCount = Number(status.queuedCount) || 0;
+    const totalDownBps = Number(status.totalDownloadSpeedBps) || 0;
+    const speedLimitRaw = typeof status.speedLimit === 'string' ? status.speedLimit.trim() : '';
+    const items = Array.isArray(status.activeTransfers) ? status.activeTransfers.slice(0, 4) : [];
+
+    if (transfersHeading) {
+      const base = current.activeTransfers || 'Active transfers';
+      const suffix = queuedCount > 0
+        ? ` · ${(current.queuedCount || '{count} queued').replace('{count}', String(queuedCount))}`
+        : '';
+      transfersHeading.textContent = `${base}${suffix}`;
+    }
+    if (transfersSpeed) {
+      transfersSpeed.textContent = formatTransferSpeed(totalDownBps);
+    }
+    if (speedLimitPill) {
+      speedLimitPill.dataset.limited = String(Boolean(speedLimitRaw));
+      speedLimitPill.textContent = speedLimitRaw
+        ? (current.speedLimitOn || 'Limit: {limit}').replace('{limit}', speedLimitRaw)
+        : (current.speedLimitOff || 'Unlimited');
+    }
+    if (pauseAllBtn) {
+      pauseAllBtn.textContent = current.pauseAll || 'Pause all';
+      pauseAllBtn.disabled = activeCount === 0;
+    }
+    if (resumeAllBtn) {
+      resumeAllBtn.textContent = current.resumeAll || 'Resume all';
+    }
+    if (openAppBtn) {
+      openAppBtn.textContent = current.openApp || 'Open app';
+    }
+
+    if (items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'transfers-empty';
+      empty.textContent = current.noActiveTransfers || 'No active transfers';
+      transfersList.replaceChildren(empty);
+      return;
+    }
+
+    const rows = items.map((item) => {
+      const row = document.createElement('div');
+      row.className = 'transfer-row';
+
+      const top = document.createElement('div');
+      top.className = 'transfer-row-top';
+
+      const name = document.createElement('span');
+      name.className = 'transfer-name';
+      name.textContent = item.fileName || item.id || '';
+      name.title = name.textContent;
+
+      const stat = document.createElement('span');
+      stat.className = 'transfer-stat';
+      const fraction = Number(item.fraction);
+      const pct = Number.isFinite(fraction)
+        ? Math.max(0, Math.min(100, Math.round(fraction * 100)))
+        : 0;
+      const speed = typeof item.speed === 'string' && item.speed.trim() ? ` · ${item.speed.trim()}` : '';
+      stat.textContent = `${pct}%${speed}`;
+
+      top.appendChild(name);
+      top.appendChild(stat);
+
+      const bar = document.createElement('div');
+      bar.className = 'transfer-bar';
+      const fill = document.createElement('div');
+      fill.className = 'transfer-bar-fill';
+      fill.style.width = `${pct}%`;
+      bar.appendChild(fill);
+
+      row.appendChild(top);
+      row.appendChild(bar);
+      return row;
+    });
+    transfersList.replaceChildren(...rows);
+  };
+
+  let statusPollActive = false;
+  let controlRefreshTimer = null;
+  const stopDesktopStatusPolling = () => {
+    statusPollActive = false;
+    if (statusPollTimer !== null) {
+      clearTimeout(statusPollTimer);
+      statusPollTimer = null;
+    }
+    if (controlRefreshTimer !== null) {
+      clearTimeout(controlRefreshTimer);
+      controlRefreshTimer = null;
+    }
+  };
+
+  const scheduleNextDesktopStatusPoll = () => {
+    if (!statusPollActive || state.connection !== 'connected') return;
+    if (statusPollTimer !== null) {
+      clearTimeout(statusPollTimer);
+    }
+    statusPollTimer = setTimeout(() => {
+      statusPollTimer = null;
+      if (statusPollActive && state.connection === 'connected') {
+        void refreshDesktopStatus();
+      }
+    }, 2500);
+  };
+
+  const refreshDesktopStatus = async () => {
+    if (!transfersCard || typeof FirelinkProtocol?.fetchDesktopStatus !== 'function') {
+      return;
+    }
+    const token = tokenInput.value.trim();
+    if (!token || state.connection !== 'connected') {
+      state.desktopStatus = null;
+      renderDesktopStatus();
+      return;
+    }
+    const reqId = ++statusRequestId;
+    try {
+      const status = await FirelinkProtocol.fetchDesktopStatus(token);
+      if (reqId !== statusRequestId || state.connection !== 'connected') return;
+      state.desktopStatus = status;
+      renderDesktopStatus();
+      if (status) {
+        void callBrowserApi(chrome.runtime, 'sendMessage', [{
+          action: 'syncActionBadge',
+          activeCount: Number(status.activeCount) || 0
+        }]);
+        scheduleNextDesktopStatusPoll();
+      } else {
+        // Older desktop (< protocol v8): hide card without re-polling.
+        stopDesktopStatusPolling();
+      }
+    } catch (error) {
+      if (reqId !== statusRequestId) return;
+      state.desktopStatus = null;
+      stopDesktopStatusPolling();
+      if (error?.serverReached && error.status === 403) {
+        state.connection = 'invalid';
+        setPairingExpanded(true);
+      } else if (error?.serverReached && error.status === 503) {
+        state.connection = 'starting';
+      } else {
+        state.connection = 'offline';
+      }
+      renderConnection();
+      renderPairing();
+      renderDesktopStatus();
+    }
+  };
+
+  const startDesktopStatusPolling = () => {
+    stopDesktopStatusPolling();
+    if (!transfersCard || typeof FirelinkProtocol?.fetchDesktopStatus !== 'function') {
+      return;
+    }
+    statusPollActive = true;
+    void refreshDesktopStatus();
+  };
+
+  const runDesktopControl = async (action) => {
+    const token = tokenInput.value.trim();
+    if (!token || typeof FirelinkProtocol?.sendDesktopControl !== 'function') return;
+    try {
+      await FirelinkProtocol.sendDesktopControl(token, action);
+      if (statusPollActive) {
+        if (controlRefreshTimer !== null) clearTimeout(controlRefreshTimer);
+        controlRefreshTimer = setTimeout(() => {
+          controlRefreshTimer = null;
+          if (statusPollActive) void refreshDesktopStatus();
+        }, 350);
+      }
+    } catch (error) {
+      // Ignore transient control errors when desktop goes offline.
+    }
   };
 
   const renderCaptureRulesSummary = () => {
@@ -247,7 +548,18 @@ document.addEventListener('DOMContentLoaded', () => {
     const current = catalog();
     const rules = state.captureRules;
     if (rules.mode !== 'rules') {
-      captureRulesSummary.textContent = current.captureRulesAll;
+      const exclusionCount = typeof captureRulesApi.countActiveExclusions === 'function'
+        ? captureRulesApi.countActiveExclusions(rules)
+        : 0;
+      if (exclusionCount > 0) {
+        const exclusionTag = (exclusionCount === 1
+          ? (current.captureRulesExclusionsOne || '1 exclusion')
+          : (current.captureRulesExclusions || '{count} exclusions')
+        ).replace('{count}', String(exclusionCount));
+        captureRulesSummary.textContent = `${current.captureRulesAll} · ${exclusionTag}`;
+      } else {
+        captureRulesSummary.textContent = current.captureRulesAll;
+      }
       return;
     }
     const parts = [];
@@ -401,8 +713,12 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!isCurrentRequest()) return;
       state.connection = 'connected';
       setPairingExpanded(false);
+      startDesktopStatusPolling();
     } catch (error) {
       if (!isCurrentRequest()) return;
+      stopDesktopStatusPolling();
+      state.desktopStatus = null;
+      renderDesktopStatus();
       if (error?.serverReached && error.status === 403) {
         state.connection = 'invalid';
         setPairingExpanded(true);
@@ -444,7 +760,11 @@ document.addEventListener('DOMContentLoaded', () => {
         return;
       }
       const tab = tabs.length > 0 && tabs[0]?.url ? tabs[0] : null;
+      if (state.activeTab?.url !== tab?.url) {
+        state.sentStreamUrls.clear();
+      }
       setMediaStatusForTab(tab);
+      loadObservedStreams(tab);
       if (!hasDownloadCapture || !isMediaFetchableTab(tab)) {
         siteSettingRow.hidden = true;
         return;
@@ -584,11 +904,43 @@ document.addEventListener('DOMContentLoaded', () => {
         return;
       }
 
+      const clickedTab = state.activeTab;
       state.media = 'opened';
       renderMediaStatus();
+      setTimeout(() => {
+        if (state.activeTab === clickedTab) loadObservedStreams(clickedTab);
+      }, 900);
+      setTimeout(() => {
+        if (state.activeTab === clickedTab) loadObservedStreams(clickedTab);
+      }, 2500);
       setTimeout(() => setMediaStatusForTab(state.activeTab), 8000);
     });
   });
+
+  if (pauseAllBtn) {
+    pauseAllBtn.addEventListener('click', () => {
+      void runDesktopControl('pause-all');
+    });
+  }
+  if (resumeAllBtn) {
+    resumeAllBtn.addEventListener('click', () => {
+      void runDesktopControl('resume-all');
+    });
+  }
+  if (openAppBtn) {
+    openAppBtn.addEventListener('click', () => {
+      void runDesktopControl('open-app');
+    });
+  }
+  if (speedLimitPill) {
+    speedLimitPill.addEventListener('click', () => {
+      void runDesktopControl('toggle-speed-limit');
+    });
+  }
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', stopDesktopStatusPolling);
+    window.addEventListener('unload', stopDesktopStatusPolling);
+  }
 
   siteToggle.addEventListener('change', (event) => {
     const hostname = currentHostname();

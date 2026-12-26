@@ -662,3 +662,150 @@ test("popup distinguishes HTTP 426 (update required) and HTTP 503 (starting) fro
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(startingFixture.elements.get("__statusText").textContent, "Firelink Is Starting");
 });
+
+test("popup renders live transfers card, controls, exclusion summary, and detected stream picker", async () => {
+  const controlsSent = [];
+  const elements = new Map();
+  const messages = [];
+  const windowListeners = {};
+  let domReady;
+
+  const makeEl = (tag = "div") => ({
+    tag,
+    children: [],
+    listeners: {},
+    dataset: {},
+    style: {},
+    classList: { add() {}, remove() {} },
+    hidden: false,
+    checked: false,
+    disabled: false,
+    value: "",
+    textContent: "",
+    title: "",
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+    setAttribute() {},
+    closest() { return null; },
+    querySelector() { return makeEl(); },
+    appendChild(child) { this.children.push(child); return child; },
+    replaceChildren(...nodes) { this.children = nodes; }
+  });
+
+  const ids = [
+    "global-toggle", "site-toggle", "site-setting-row", "current-hostname",
+    "capture-downloads-row", "capture-rules-btn", "capture-rules-label",
+    "capture-rules-summary", "settings-toggle", "settings-panel",
+    "language-label", "theme-label", "language-select", "theme-select",
+    "connection-status", "extension-token", "save-token-btn",
+    "pairing-section", "pairing-content", "pairing-toggle-btn",
+    "pairing-desc", "fetch-media-btn", "media-status", "fetch-media-label",
+    "capture-downloads-label", "disable-on-site-label", "pairing-label",
+    "detected-streams-section", "detected-streams-heading", "detected-streams-list",
+    "transfers-card", "transfers-heading", "transfers-speed", "speed-limit-pill",
+    "transfers-list", "pause-all-btn", "resume-all-btn", "open-app-btn"
+  ];
+  ids.forEach(id => elements.set(id, makeEl()));
+  const statusText = makeEl("span");
+  elements.get("connection-status").querySelector = () => statusText;
+
+  const context = vm.createContext({
+    console,
+    URL,
+    navigator: { language: "en-US" },
+    document: {
+      activeElement: null,
+      documentElement: { dataset: {}, style: {} },
+      addEventListener(type, fn) { if (type === "DOMContentLoaded") domReady = fn; },
+      getElementById(id) { return elements.get(id); },
+      createElement(tag) { return makeEl(tag); }
+    },
+    window: {
+      addEventListener(type, fn) { windowListeners[type] = fn; },
+      matchMedia() { return { matches: false, addEventListener() {}, addListener() {} }; }
+    },
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    FirelinkPopupI18n: popupI18n,
+    FirelinkCaptureRules: captureRulesApi,
+    FirelinkProtocol: {
+      signedFetch: async () => ({ ok: true }),
+      fetchDesktopStatus: async () => ({
+        activeCount: 1,
+        queuedCount: 2,
+        completedCount: 4,
+        totalDownloadSpeedBps: 2 * 1024 * 1024,
+        totalUploadSpeedBps: 0,
+        speedLimit: "5 MB/s",
+        activeTransfers: [{
+          id: "dl-1",
+          fileName: "ubuntu.iso",
+          status: "downloading",
+          fraction: 0.424,
+          speed: "2.0 MB/s",
+          eta: "1m"
+        }]
+      }),
+      sendDesktopControl: async (_token, action) => {
+        controlsSent.push(action);
+        return { ok: true };
+      }
+    },
+    chrome: {
+      runtime: {
+        lastError: null,
+        sendMessage(msg, cb) {
+          messages.push(msg);
+          if (msg.action === "getObservedMediaStreams") {
+            cb({ ok: true, streams: [{ url: "https://cdn.example/master.m3u8", kind: "hls", master: true }] });
+            return;
+          }
+          cb({ ok: true });
+        }
+      },
+      tabs: {
+        query(_q, cb) { cb([{ id: 7, url: "https://video.example/watch" }]); }
+      },
+      storage: {
+        local: {
+          get(_keys, cb) {
+            cb({
+              globalCapture: true,
+              extensionToken: "pairing-token",
+              captureRules: { mode: "all", excludedExtensions: ["pdf"] }
+            });
+          },
+          set(_val, cb) { cb?.(); }
+        }
+      }
+    }
+  });
+
+  vm.runInContext(popupSource, context);
+  domReady();
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  assert.equal(elements.get("capture-rules-summary").textContent, "All downloads · 1 exclusion");
+  assert.equal(elements.get("transfers-card").hidden, false);
+  assert.equal(elements.get("transfers-speed").textContent, "↓ 2.0 MB/s");
+  assert.equal(elements.get("speed-limit-pill").textContent, "Limit: 5 MB/s");
+  assert.equal(elements.get("transfers-list").children.length, 1);
+  assert.equal(elements.get("transfers-list").children[0].children[0].children[1].textContent, "42% · 2.0 MB/s");
+
+  elements.get("pause-all-btn").listeners.click();
+  elements.get("speed-limit-pill").listeners.click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(controlsSent, ["pause-all", "toggle-speed-limit"]);
+  assert.ok(messages.some(m => m.action === "syncActionBadge" && m.activeCount === 1));
+
+  assert.equal(elements.get("detected-streams-section").hidden, false);
+  assert.equal(elements.get("detected-streams-list").children.length, 1);
+  const sendBtn = elements.get("detected-streams-list").children[0].children[2];
+  sendBtn.listeners.click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(messages.some(m => m.action === "sendObservedMediaStream" && m.url === "https://cdn.example/master.m3u8"));
+
+  // Closing the popup must stop recursive status polling cleanly.
+  windowListeners.pagehide?.();
+});

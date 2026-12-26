@@ -47,6 +47,29 @@
       </span>
     </button>
 
+    <div class="streams-card" id="detected-streams-section" hidden>
+      <div class="streams-header">
+        <span class="section-mini-title" id="detected-streams-heading">Detected streams</span>
+      </div>
+      <div class="streams-list" id="detected-streams-list"></div>
+    </div>
+
+    <div class="transfers-card" id="transfers-card" hidden>
+      <div class="transfers-header">
+        <span class="section-mini-title" id="transfers-heading">Active transfers</span>
+        <div class="transfers-meta">
+          <span class="transfers-speed" id="transfers-speed" dir="ltr"></span>
+          <button class="speed-limit-pill" id="speed-limit-pill" type="button"></button>
+        </div>
+      </div>
+      <div class="transfers-list" id="transfers-list"></div>
+      <div class="transfers-actions">
+        <button class="mini-action-btn" id="pause-all-btn" type="button">Pause all</button>
+        <button class="mini-action-btn" id="resume-all-btn" type="button">Resume all</button>
+        <button class="mini-action-btn" id="open-app-btn" type="button">Open app</button>
+      </div>
+    </div>
+
     <div class="setting-row compact-row" id="capture-downloads-row">
       <div class="setting-info">
         <span class="setting-title" id="capture-downloads-label">Capture downloads</span>

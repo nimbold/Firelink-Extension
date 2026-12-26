@@ -4,5 +4,11 @@
   },
   "extensionDescription": {
     "message": "ارسال دانلودها، پیوندها و صفحه‌های رسانه از مرورگر به دانلودمنیجر دسکتاپ Firelink."
+  },
+  "commandFetchMedia": {
+    "message": "دریافت رسانه از تب فعال با Firelink"
+  },
+  "commandToggleCapture": {
+    "message": "تغییر وضعیت دریافت خودکار دانلود در Firelink"
   }
 }

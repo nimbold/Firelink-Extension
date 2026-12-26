@@ -9,12 +9,17 @@
   const MAX_CAPTURE_RULE_ITEMS = 200;
   const MAX_MIN_FILE_SIZE_VALUE = 1024 * 1024;
   const DEFAULT_MIN_FILE_SIZE_VALUE = 500;
+  const DEFAULT_EXCLUDE_MIN_SIZE_VALUE = 1;
   const EXTENSION_TOKEN_PATTERN = /^[a-z0-9][a-z0-9+_-]{0,15}(?:\.[a-z0-9][a-z0-9+_-]{0,15}){0,2}$/;
   const IPV4_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/;
   const TORRENT_MIME_TYPES = new Set([
     "application/bittorrent",
     "application/x-bittorrent",
     "application/x-torrent"
+  ]);
+  const NZB_MIME_TYPES = new Set([
+    "application/x-nzb",
+    "application/nzb"
   ]);
 
   const DEFAULT_CAPTURE_RULES = Object.freeze({
@@ -23,7 +28,12 @@
     minFileSizeValue: DEFAULT_MIN_FILE_SIZE_VALUE,
     minFileSizeUnit: "MB",
     extensions: Object.freeze([]),
-    domains: Object.freeze([])
+    domains: Object.freeze([]),
+    excludeMinSizeEnabled: false,
+    excludeMinSizeValue: DEFAULT_EXCLUDE_MIN_SIZE_VALUE,
+    excludeMinSizeUnit: "MB",
+    excludedExtensions: Object.freeze([]),
+    excludedDomains: Object.freeze([])
   });
 
   function cloneCaptureRules(rules) {
@@ -33,7 +43,12 @@
       minFileSizeValue: rules.minFileSizeValue,
       minFileSizeUnit: rules.minFileSizeUnit,
       extensions: [...rules.extensions],
-      domains: [...rules.domains]
+      domains: [...rules.domains],
+      excludeMinSizeEnabled: rules.excludeMinSizeEnabled,
+      excludeMinSizeValue: rules.excludeMinSizeValue,
+      excludeMinSizeUnit: rules.excludeMinSizeUnit,
+      excludedExtensions: [...rules.excludedExtensions],
+      excludedDomains: [...rules.excludedDomains]
     };
   }
 
@@ -49,17 +64,17 @@
     return FILE_SIZE_UNITS.includes(upper) ? upper : "MB";
   }
 
-  function normalizeMinFileSizeValue(value) {
+  function normalizeMinFileSizeValue(value, fallback = DEFAULT_MIN_FILE_SIZE_VALUE) {
     const parsed = typeof value === "number"
       ? value
       : typeof value === "string" && value.trim() !== ""
       ? Number(value.trim())
       : NaN;
     if (!Number.isFinite(parsed) || parsed <= 0 || parsed > MAX_MIN_FILE_SIZE_VALUE) {
-      return DEFAULT_MIN_FILE_SIZE_VALUE;
+      return fallback;
     }
     const rounded = Math.round(parsed * 100) / 100;
-    return rounded > 0 ? rounded : DEFAULT_MIN_FILE_SIZE_VALUE;
+    return rounded > 0 ? rounded : fallback;
   }
 
   function normalizeExtensionToken(raw) {
@@ -175,10 +190,15 @@
     return {
       mode: normalizeCaptureMode(raw.mode),
       minFileSizeEnabled: raw.minFileSizeEnabled === true,
-      minFileSizeValue: normalizeMinFileSizeValue(raw.minFileSizeValue),
+      minFileSizeValue: normalizeMinFileSizeValue(raw.minFileSizeValue, DEFAULT_MIN_FILE_SIZE_VALUE),
       minFileSizeUnit: normalizeFileSizeUnit(raw.minFileSizeUnit),
       extensions: parseExtensionTokens(raw.extensions).valid,
-      domains: parseDomainTokens(raw.domains).valid
+      domains: parseDomainTokens(raw.domains).valid,
+      excludeMinSizeEnabled: raw.excludeMinSizeEnabled === true,
+      excludeMinSizeValue: normalizeMinFileSizeValue(raw.excludeMinSizeValue, DEFAULT_EXCLUDE_MIN_SIZE_VALUE),
+      excludeMinSizeUnit: normalizeFileSizeUnit(raw.excludeMinSizeUnit),
+      excludedExtensions: parseExtensionTokens(raw.excludedExtensions).valid,
+      excludedDomains: parseDomainTokens(raw.excludedDomains).valid
     };
   }
 
@@ -189,6 +209,15 @@
     }
     const multiplier = FILE_SIZE_UNIT_BYTES[rules.minFileSizeUnit] || FILE_SIZE_UNIT_BYTES.MB;
     return Math.round(rules.minFileSizeValue * multiplier);
+  }
+
+  function getExcludeMinSizeBytes(rawRules) {
+    const rules = normalizeCaptureRules(rawRules);
+    if (!rules.excludeMinSizeEnabled) {
+      return null;
+    }
+    const multiplier = FILE_SIZE_UNIT_BYTES[rules.excludeMinSizeUnit] || FILE_SIZE_UNIT_BYTES.MB;
+    return Math.round(rules.excludeMinSizeValue * multiplier);
   }
 
   function countActiveCriteria(rawRules) {
@@ -206,8 +235,27 @@
     return count;
   }
 
+  function countActiveExclusions(rawRules) {
+    const rules = normalizeCaptureRules(rawRules);
+    let count = 0;
+    if (rules.excludeMinSizeEnabled) {
+      count += 1;
+    }
+    if (rules.excludedExtensions.length > 0) {
+      count += 1;
+    }
+    if (rules.excludedDomains.length > 0) {
+      count += 1;
+    }
+    return count;
+  }
+
   function hasActiveCaptureRules(rawRules) {
     return countActiveCriteria(rawRules) > 0;
+  }
+
+  function hasActiveExclusions(rawRules) {
+    return countActiveExclusions(rawRules) > 0;
   }
 
   function normalizePositiveBytes(value) {
@@ -320,6 +368,13 @@
     return TORRENT_MIME_TYPES.has(mime.split(";", 1)[0].trim().toLowerCase());
   }
 
+  function isNzbMimeType(mime) {
+    if (typeof mime !== "string") {
+      return false;
+    }
+    return NZB_MIME_TYPES.has(mime.split(";", 1)[0].trim().toLowerCase());
+  }
+
   function isMagnetCandidate(candidate) {
     if (candidate?.isMagnet === true) {
       return true;
@@ -354,9 +409,81 @@
     return filenames;
   }
 
+  function matchesExtensionList(candidate, extensionList) {
+    if (extensionList.length === 0) {
+      return false;
+    }
+    if (isMagnetCandidate(candidate) && extensionList.includes("magnet")) {
+      return true;
+    }
+    if ((candidate.isTorrent === true || isTorrentMimeType(candidate.mime))
+      && extensionList.includes("torrent")) {
+      return true;
+    }
+    if ((candidate.isNzb === true || isNzbMimeType(candidate.mime))
+      && extensionList.includes("nzb")) {
+      return true;
+    }
+    const filenames = extractCandidateFilenames(candidate);
+    for (const filename of filenames) {
+      if (extensionList.some(ext => filenameMatchesExtension(filename, ext))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function matchesDomainList(candidate, domainList) {
+    if (domainList.length === 0) {
+      return false;
+    }
+    const hosts = [
+      extractHostFromURL(candidate.referrer),
+      extractHostFromURL(candidate.url),
+      extractHostFromURL(candidate.finalUrl)
+    ].filter(Boolean);
+    for (const host of hosts) {
+      if (domainList.some(domain => domainMatchesHost(domain, host))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function matchesCaptureRules(rawRules, candidate = {}) {
     const rules = normalizeCaptureRules(rawRules);
     if (rules.mode !== "rules") {
+      const excludeMinSizeBytes = getExcludeMinSizeBytes(rules);
+      const hasExcludeSize = excludeMinSizeBytes !== null;
+      const hasExcludeExt = rules.excludedExtensions.length > 0;
+      const hasExcludeDomain = rules.excludedDomains.length > 0;
+
+      if (!hasExcludeSize && !hasExcludeExt && !hasExcludeDomain) {
+        return { matched: true, definitive: true, reason: "mode-all" };
+      }
+
+      if (hasExcludeDomain && matchesDomainList(candidate, rules.excludedDomains)) {
+        return { matched: false, definitive: true, reason: "excluded-domain" };
+      }
+      if (hasExcludeExt && matchesExtensionList(candidate, rules.excludedExtensions)) {
+        return { matched: false, definitive: true, reason: "excluded-extension" };
+      }
+      const sizeBytes = extractDownloadSizeBytes(candidate, candidate.observedFields);
+      if (hasExcludeSize && sizeBytes !== null && sizeBytes < excludeMinSizeBytes) {
+        return { matched: false, definitive: true, reason: "excluded-size" };
+      }
+
+      if (candidate.settled !== true) {
+        const domainPending = hasExcludeDomain
+          && !extractHostFromURL(candidate.finalUrl)
+          && candidate.hasUsableFilename !== true;
+        const extensionPending = hasExcludeExt && candidate.hasUsableFilename !== true;
+        const sizePending = hasExcludeSize && sizeBytes === null;
+        if (domainPending || extensionPending || sizePending) {
+          return { matched: false, definitive: false, reason: "pending-metadata" };
+        }
+      }
+
       return { matched: true, definitive: true, reason: "mode-all" };
     }
 
@@ -369,33 +496,12 @@
       return { matched: false, definitive: true, reason: "no-active-rules" };
     }
 
-    if (hasDomainRule) {
-      const hosts = [
-        extractHostFromURL(candidate.referrer),
-        extractHostFromURL(candidate.url),
-        extractHostFromURL(candidate.finalUrl)
-      ].filter(Boolean);
-      for (const host of hosts) {
-        if (rules.domains.some(domain => domainMatchesHost(domain, host))) {
-          return { matched: true, definitive: true, reason: "domain" };
-        }
-      }
+    if (hasDomainRule && matchesDomainList(candidate, rules.domains)) {
+      return { matched: true, definitive: true, reason: "domain" };
     }
 
-    if (hasExtensionRule) {
-      if (isMagnetCandidate(candidate) && rules.extensions.includes("magnet")) {
-        return { matched: true, definitive: true, reason: "extension" };
-      }
-      if ((candidate.isTorrent === true || isTorrentMimeType(candidate.mime))
-        && rules.extensions.includes("torrent")) {
-        return { matched: true, definitive: true, reason: "extension" };
-      }
-      const filenames = extractCandidateFilenames(candidate);
-      for (const filename of filenames) {
-        if (rules.extensions.some(ext => filenameMatchesExtension(filename, ext))) {
-          return { matched: true, definitive: true, reason: "extension" };
-        }
-      }
+    if (hasExtensionRule && matchesExtensionList(candidate, rules.extensions)) {
+      return { matched: true, definitive: true, reason: "extension" };
     }
 
     const sizeBytes = extractDownloadSizeBytes(candidate, candidate.observedFields);
@@ -420,6 +526,58 @@
     };
   }
 
+  function exportRulesPayload(rawRules, siteToggles = {}) {
+    const normalized = normalizeCaptureRules(rawRules);
+    const disabledSites = siteToggles && typeof siteToggles === "object" && !Array.isArray(siteToggles)
+      ? parseDomainTokens(
+          Object.keys(siteToggles).filter(host => siteToggles[host] === true)
+        ).valid.sort((a, b) => a.localeCompare(b))
+      : [];
+    return {
+      version: 1,
+      captureRules: normalized,
+      disabledSites
+    };
+  }
+
+  function parseImportedRulesPayload(input) {
+    let parsed = input;
+    if (typeof input === "string") {
+      try {
+        parsed = JSON.parse(input);
+      } catch (error) {
+        return { ok: false, error: "invalid-json" };
+      }
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: "invalid-format" };
+    }
+    const rawRules = parsed.captureRules && typeof parsed.captureRules === "object" && !Array.isArray(parsed.captureRules)
+      ? parsed.captureRules
+      : ("mode" in parsed || "extensions" in parsed || "domains" in parsed
+          || "excludedExtensions" in parsed || "excludedDomains" in parsed
+          || "minFileSizeEnabled" in parsed || "excludeMinSizeEnabled" in parsed)
+      ? parsed
+      : null;
+    if (!rawRules) {
+      return { ok: false, error: "missing-rules" };
+    }
+    const captureRules = normalizeCaptureRules(rawRules);
+    let disabledSites = null;
+    if (Array.isArray(parsed.disabledSites)) {
+      disabledSites = parseDomainTokens(parsed.disabledSites).valid;
+    } else if (parsed.siteToggles && typeof parsed.siteToggles === "object" && !Array.isArray(parsed.siteToggles)) {
+      disabledSites = parseDomainTokens(
+        Object.keys(parsed.siteToggles).filter(host => parsed.siteToggles[host] === true)
+      ).valid;
+    }
+    return {
+      ok: true,
+      captureRules,
+      disabledSites
+    };
+  }
+
   const api = Object.freeze({
     CAPTURE_RULE_MODES,
     FILE_SIZE_UNITS,
@@ -427,6 +585,7 @@
     MAX_CAPTURE_RULE_ITEMS,
     MAX_MIN_FILE_SIZE_VALUE,
     DEFAULT_MIN_FILE_SIZE_VALUE,
+    DEFAULT_EXCLUDE_MIN_SIZE_VALUE,
     DEFAULT_CAPTURE_RULES,
     cloneCaptureRules,
     normalizeCaptureMode,
@@ -438,14 +597,20 @@
     parseDomainTokens,
     normalizeCaptureRules,
     getMinFileSizeBytes,
+    getExcludeMinSizeBytes,
     countActiveCriteria,
+    countActiveExclusions,
     hasActiveCaptureRules,
+    hasActiveExclusions,
     extractDownloadSizeBytes,
     extractHostFromURL,
     domainMatchesHost,
     filenameMatchesExtension,
     extractCandidateFilenames,
-    matchesCaptureRules
+    isNzbMimeType,
+    matchesCaptureRules,
+    exportRulesPayload,
+    parseImportedRulesPayload
   });
 
   root.FirelinkCaptureRules = api;

@@ -39,6 +39,7 @@ const CAPTURE_PAUSE_SETTLE_INTERVAL_MS = 50;
 const HISTORICAL_DOWNLOAD_MAX_AGE_MS = 15_000;
 const TORRENT_CAPTURE_PROTOCOL_VERSION = 5;
 const TORRENT_BINARY_CAPTURE_PROTOCOL_VERSION = 6;
+const NZB_CAPTURE_PROTOCOL_VERSION = 8;
 const MAX_TORRENT_BYTES = 16 * 1024 * 1024;
 const MAX_ENCODED_TORRENT_BYTES = Math.ceil(MAX_TORRENT_BYTES / 3) * 4;
 const WEAK_CAPTURE_FILENAMES = new Set(["identifier", "download", "view", "uc"]);
@@ -46,6 +47,10 @@ const TORRENT_MIME_TYPES = new Set([
   "application/bittorrent",
   "application/x-bittorrent",
   "application/x-torrent"
+]);
+const NZB_MIME_TYPES = new Set([
+  "application/x-nzb",
+  "application/nzb"
 ]);
 const MAX_HANDOFF_URLS = 200;
 const SELECTION_LINK_MESSAGE_ACTION = "extractSelectionLinksV2";
@@ -71,13 +76,17 @@ const MEDIA_DISCOVERY_SAFE_HEADER_NAMES = Object.freeze({
 const PENDING_CAPTURE_STORAGE_KEY = "pendingAutomaticCaptures";
 const PENDING_CAPTURE_RECOVERY_ALARM = "firelink-pending-capture-recovery";
 const PENDING_CAPTURE_RECOVERY_DELAY_MS = 30_000;
+const STATUS_BADGE_ALARM = "firelink-status-badge-sync";
+const RECENT_OBSERVED_MEDIA_MAX_PER_TAB = 12;
 let launchSession = null;
 let launchCleanup = Promise.resolve();
+let toggleCaptureMutation = Promise.resolve();
 const pendingDownloadFilenameWaits = new Map();
 let pendingCaptureMutation = Promise.resolve();
 let pendingCaptureRecovery = null;
 const activeAutomaticCaptures = new Map();
 const activeMediaDiscoverySessions = new Map();
+const recentObservedMediaByTab = new Map();
 const activeMediaFetchHandoffs = new Map();
 const mediaDiscoveryObserverRegistrations = new Map();
 const pendingMediaDocumentIdentityRequests = new Map();
@@ -1043,6 +1052,7 @@ function mergeMediaDiscoveryCandidate(session, candidate) {
     })()
     : candidate;
   session.candidates.set(candidate.url, merged);
+  recordObservedMediaCandidate(session, merged);
 
   if (session.candidates.size <= MEDIA_DISCOVERY_MAX_CANDIDATES) {
     return;
@@ -1054,6 +1064,117 @@ function mergeMediaDiscoveryCandidate(session, candidate) {
   if (worst) {
     session.candidates.delete(worst.url);
   }
+}
+
+function recordObservedMediaCandidate(session, candidate) {
+  const tabId = mediaDiscoveryTabId(session?.tabId);
+  if (tabId === null || !candidate?.url) {
+    return;
+  }
+  const pageUrl = session.canonicalURL || normalizePageMediaURL(session.pageURL) || "";
+  if (!pageUrl) {
+    return;
+  }
+  const existing = recentObservedMediaByTab.get(tabId);
+  const bucket = existing && existing.pageUrl === pageUrl
+    ? existing
+    : { pageUrl, updatedAt: Date.now(), map: new Map() };
+  bucket.updatedAt = Date.now();
+  bucket.map.set(candidate.url, {
+    url: candidate.url,
+    kind: candidate.kind || mediaManifestKind(candidate.url) || "media",
+    referer: candidate.referer || session.pageURL || pageUrl,
+    headers: normalizeSafeMediaHeaders(candidate.headers),
+    master: isLikelyMasterPlaylist(candidate.url),
+    priority: mediaCandidatePriority(candidate.url),
+    sequence: candidate.sequence || 0
+  });
+  if (bucket.map.size > RECENT_OBSERVED_MEDIA_MAX_PER_TAB) {
+    const sorted = Array.from(bucket.map.values()).sort((left, right) => {
+      if (left.priority !== right.priority) return left.priority - right.priority;
+      return right.sequence - left.sequence;
+    });
+    bucket.map = new Map(
+      sorted.slice(0, RECENT_OBSERVED_MEDIA_MAX_PER_TAB).map(item => [item.url, item])
+    );
+  }
+  recentObservedMediaByTab.set(tabId, bucket);
+}
+
+function getObservedMediaStreamsForTab(tabId, pageUrl) {
+  const normalizedTabId = mediaDiscoveryTabId(tabId);
+  if (normalizedTabId === null) {
+    return [];
+  }
+  const bucket = recentObservedMediaByTab.get(normalizedTabId);
+  if (!bucket) {
+    return [];
+  }
+  const canonical = normalizePageMediaURL(pageUrl);
+  if (canonical && bucket.pageUrl !== canonical) {
+    return [];
+  }
+  return Array.from(bucket.map.values())
+    .sort((left, right) => {
+      if (left.priority !== right.priority) return left.priority - right.priority;
+      return right.sequence - left.sequence;
+    })
+    .map(item => ({
+      url: item.url,
+      kind: item.kind,
+      master: item.master
+    }));
+}
+
+function updateActionBadge(activeCount) {
+  const normalizedCount = Number.isFinite(activeCount) && activeCount > 0
+    ? Math.trunc(activeCount)
+    : 0;
+  if (chrome.action?.setBadgeText) {
+    const text = normalizedCount > 0 ? String(Math.min(normalizedCount, 99)) : "";
+    void callExtensionApi(chrome.action, "setBadgeText", [{ text }]);
+  }
+  if (normalizedCount > 0 && chrome.action?.setBadgeBackgroundColor) {
+    void callExtensionApi(chrome.action, "setBadgeBackgroundColor", [{ color: "#ff7a1a" }]);
+  }
+  if (chrome.alarms?.create && chrome.alarms?.clear) {
+    if (normalizedCount > 0) {
+      try {
+        chrome.alarms.create(STATUS_BADGE_ALARM, { delayInMinutes: 1 });
+      } catch (error) {
+        // Ignore alarm scheduling failures in restricted environments.
+      }
+    } else {
+      void callExtensionApi(chrome.alarms, "clear", [STATUS_BADGE_ALARM]);
+    }
+  }
+}
+
+async function syncActionBadgeFromDesktop() {
+  await settingsLoaded;
+  if (!cachedSettings.extensionToken || typeof FirelinkProtocol?.fetchDesktopStatus !== "function") {
+    updateActionBadge(0);
+    return;
+  }
+  try {
+    const status = await FirelinkProtocol.fetchDesktopStatus(cachedSettings.extensionToken);
+    updateActionBadge(status?.activeCount || 0);
+  } catch (error) {
+    updateActionBadge(0);
+  }
+}
+
+function isExtensionPageSender(sender) {
+  if (!sender || typeof sender !== "object") {
+    return true;
+  }
+  if (sender.tab) {
+    return false;
+  }
+  if (sender.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
+    return false;
+  }
+  return true;
 }
 
 function completeMediaDiscoverySession(session) {
@@ -1807,7 +1928,16 @@ function cancelMediaDiscoveryOnActivation(activeInfo) {
 
 if (chrome.tabs?.onUpdated?.addListener) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-    const session = activeMediaDiscoverySessions.get(mediaDiscoveryTabId(tabId));
+    const normalizedTabId = mediaDiscoveryTabId(tabId);
+    if (normalizedTabId !== null) {
+      const bucket = recentObservedMediaByTab.get(normalizedTabId);
+      if (bucket && (changeInfo?.status === "loading"
+        || (typeof changeInfo?.url === "string"
+          && normalizePageMediaURL(changeInfo.url) !== bucket.pageUrl))) {
+        recentObservedMediaByTab.delete(normalizedTabId);
+      }
+    }
+    const session = activeMediaDiscoverySessions.get(normalizedTabId);
     if (!session || session.closed) {
       return;
     }
@@ -1827,6 +1957,10 @@ if (chrome.tabs?.onUpdated?.addListener) {
 if (chrome.tabs?.onRemoved?.addListener) {
   chrome.tabs.onRemoved.addListener(tabId => {
     launchOriginTabByLaunchTabId.delete(tabId);
+    const normalizedTabId = mediaDiscoveryTabId(tabId);
+    if (normalizedTabId !== null) {
+      recentObservedMediaByTab.delete(normalizedTabId);
+    }
     cancelMediaDiscoveryForTab(tabId);
   });
 }
@@ -1926,6 +2060,7 @@ function buildCaptureRuleCandidate(recordOrItem, liveItem = null, observedFields
     totalBytes,
     fileSize,
     isTorrent: options.isTorrent === true || isTorrentDownload({ url, finalUrl, mime }, filename),
+    isNzb: options.isNzb === true || isNzbDownload({ url, finalUrl, mime }, filename),
     isMagnet: options.isMagnet === true || isMagnetURL(url),
     settled: options.settled === true
   };
@@ -3170,6 +3305,40 @@ function isTorrentDownload(downloadItem, filename) {
     );
 }
 
+function isNzbFilename(value) {
+  return normalizeCaptureFilename(value).toLowerCase().endsWith(".nzb");
+}
+
+function isNzbURL(value) {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol)
+      && url.pathname.toLowerCase().endsWith(".nzb");
+  } catch (error) {
+    return false;
+  }
+}
+
+function isNzbMime(value) {
+  if (typeof value !== "string") {
+    return false;
+  }
+  return NZB_MIME_TYPES.has(value.split(";", 1)[0].trim().toLowerCase());
+}
+
+function isNzbDownload(downloadItem, filename) {
+  return isNzbFilename(filename)
+    || isNzbMime(downloadItem?.mime)
+    || [downloadItem?.url, downloadItem?.finalUrl].some(value => isNzbURL(value));
+}
+
+function isDefiniteNzbDownload(record, downloadItem, observedFields = {}) {
+  const observedRecord = { ...record, ...observedFields };
+  return isNzbDownload(downloadItem, downloadItem?.filename)
+    || isNzbDownload(downloadItem, observedRecord.filename)
+    || isNzbDownload(observedRecord, observedRecord.filename);
+}
+
 function isBrowserLocalTorrentURL(value) {
   try {
     return ["blob:", "data:"].includes(new URL(value).protocol);
@@ -3294,12 +3463,17 @@ async function sendToFirelink(urls, referer = "", options = {}) {
   const cookieString = cookieScopes.find(scope => scope.url === normalizedURLs[0])?.cookies || "";
 
   const containsTorrentURL = normalizedURLs.some(url => isTorrentURL(url) || isMagnetURL(url));
+  const containsNzbURL = normalizedURLs.some(url => isNzbURL(url));
   // The desktop torrent contract is intentionally single-source. A mixed
   // selection can still include a magnet as an ordinary Add-modal row, but it
   // must not be mislabeled as one torrent request and rejected as a batch.
   const isTorrent = options.media !== true
     && normalizedURLs.length === 1
     && (options.torrent === true || containsTorrentURL || hasTorrentBytes);
+  const isNzb = options.media !== true
+    && !isTorrent
+    && normalizedURLs.length === 1
+    && (options.nzb === true || containsNzbURL || isNzbFilename(options.filename));
   if (hasTorrentBytes && (options.media === true || !isTorrent)) {
     return false;
   }
@@ -3344,6 +3518,9 @@ async function sendToFirelink(urls, referer = "", options = {}) {
   if (isTorrent) {
     payload.torrent = true;
   }
+  if (isNzb) {
+    payload.nzb = true;
+  }
   if (options.batch === true && normalizedURLs.length >= 2) {
     payload.batch = true;
     if (typeof options.batchName === "string" && options.batchName.trim()) {
@@ -3357,6 +3534,8 @@ async function sendToFirelink(urls, referer = "", options = {}) {
       : LEGACY_MEDIA_FETCH_PROTOCOL_VERSION
     : hasTorrentBytes
     ? TORRENT_BINARY_CAPTURE_PROTOCOL_VERSION
+    : isNzb
+    ? NZB_CAPTURE_PROTOCOL_VERSION
     : (isTorrent || containsTorrentURL || options.torrent === true)
     ? TORRENT_CAPTURE_PROTOCOL_VERSION
     : captureMode === "automatic" ? 3 : undefined;
@@ -3694,10 +3873,16 @@ async function handleAutomaticCapture(
       currentDownload,
       session.observedDownloadFields
     );
+    let nzb = !torrent && isDefiniteNzbDownload(
+      record,
+      currentDownload,
+      session.observedDownloadFields
+    );
     if (!evaluateAutomaticCaptureCandidate(
       buildCaptureRuleCandidate(record, currentDownload, session.observedDownloadFields, {
         settled: true,
-        isTorrent: torrent
+        isTorrent: torrent,
+        isNzb: nzb
       })
     ).allowed) {
       await removePendingCaptureAndResume(record.id, session);
@@ -3721,7 +3906,8 @@ async function handleAutomaticCapture(
     if (!evaluateAutomaticCaptureCandidate(
       buildCaptureRuleCandidate(record, currentDownload, session.observedDownloadFields, {
         settled: true,
-        isTorrent: torrent
+        isTorrent: torrent,
+        isNzb: nzb
       })
     ).allowed) {
       await abandonBeforeHandoff();
@@ -3775,10 +3961,16 @@ async function handleAutomaticCapture(
       ownedBeforeSend,
       session.observedDownloadFields
     );
+    nzb = !torrent && isDefiniteNzbDownload(
+      record,
+      ownedBeforeSend,
+      session.observedDownloadFields
+    );
     if (!evaluateAutomaticCaptureCandidate(
       buildCaptureRuleCandidate(record, ownedBeforeSend, session.observedDownloadFields, {
         settled: true,
-        isTorrent: torrent
+        isTorrent: torrent,
+        isNzb: nzb
       })
     ).allowed) {
       await abandonBeforeHandoff();
@@ -3800,6 +3992,7 @@ async function handleAutomaticCapture(
           notifyOnFailure: false,
           filename: record.filename || undefined,
           torrent,
+          nzb,
           onRequestMayHaveBeenSent: () => {
             session.handoffMayHaveBeenSent = true;
           }
@@ -3833,7 +4026,8 @@ async function handleAutomaticCapture(
       || !evaluateAutomaticCaptureCandidate(
         buildCaptureRuleCandidate(record, ownedBeforeSend, session.observedDownloadFields, {
           settled: true,
-          isTorrent: torrent
+          isTorrent: torrent,
+          isNzb: nzb
         })
       ).allowed
       || automaticCaptureInvalidated(session)) {
@@ -4966,7 +5160,60 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     return false;
   }
 
+  if (request?.action === "getObservedMediaStreams") {
+    if (!isExtensionPageSender(_sender)) {
+      sendResponse({ ok: false, streams: [] });
+      return false;
+    }
+    const streams = getObservedMediaStreamsForTab(request.tabId, request.pageUrl);
+    sendResponse({ ok: true, streams });
+    return false;
+  }
+
+  if (request?.action === "sendObservedMediaStream") {
+    if (!isExtensionPageSender(_sender)) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    const tabId = mediaDiscoveryTabId(request.tabId);
+    const streamUrl = normalizeMediaManifestURL(request.url) || normalizePageMediaURL(request.url);
+    const canonicalPage = normalizePageMediaURL(request.pageUrl);
+    const bucket = tabId !== null ? recentObservedMediaByTab.get(tabId) : null;
+    const matched = streamUrl && bucket && (!canonicalPage || bucket.pageUrl === canonicalPage)
+      ? bucket.map?.get(streamUrl) || null
+      : null;
+    if (!matched) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    const referer = matched.referer || canonicalPage || "";
+    const headers = matched.headers || undefined;
+    void sendToFirelink([matched.url], referer, {
+      media: true,
+      mediaHeaders: headers,
+      notifyOnSuccess: false,
+      notifyOnFailure: false
+    }).then(accepted => {
+      sendResponse({ ok: accepted === true });
+    }).catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (request?.action === "syncActionBadge") {
+    if (!isExtensionPageSender(_sender)) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    updateActionBadge(request.activeCount);
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (request?.action !== "fetchMediaForActiveTab") {
+    return false;
+  }
+  if (!isExtensionPageSender(_sender)) {
+    sendResponse({ ok: false });
     return false;
   }
 
@@ -5451,10 +5698,70 @@ chrome.downloads?.onCreated?.addListener(async downloadItem => {
   await handleAutomaticCapture(downloadItem, filenameWait, record, session);
 });
 
+if (chrome.commands?.onCommand?.addListener) {
+  chrome.commands.onCommand.addListener(command => {
+    if (command === "fetch-media") {
+      void callExtensionApi(chrome.tabs, "query", [{ active: true, currentWindow: true }])
+        .then(result => {
+          const tab = result.ok && Array.isArray(result.value) ? result.value[0] || null : null;
+          if (!tab || !normalizePageMediaURL(tab.url)) {
+            notify(
+              backgroundText("notifications", "mediaTitle", "Firelink Media Fetch"),
+              backgroundText(
+                "notifications",
+                "mediaOpenPage",
+                "Open a normal web page, then try Fetch media again."
+              )
+            );
+            return;
+          }
+          return fetchMediaForTab(tab, { notifyOnSuccess: true });
+        })
+        .catch(() => {});
+      return;
+    }
+
+    if (command === "toggle-capture") {
+      if (!chrome.downloads) {
+        return;
+      }
+      toggleCaptureMutation = toggleCaptureMutation
+        .catch(() => {})
+        .then(async () => {
+          await settingsLoaded;
+          const nextValue = cachedSettings.globalCapture !== true;
+          const result = await callExtensionApi(chrome.storage.local, "set", [{ globalCapture: nextValue }]);
+          if (!result.ok) {
+            return;
+          }
+          cachedSettings.globalCapture = nextValue;
+          capturePolicyRevision += 1;
+          notify(
+            backgroundText("notifications", "captureTitle", "Firelink Download Capture"),
+            nextValue
+              ? backgroundText(
+                "notifications",
+                "captureEnabledMessage",
+                "Automatic download capture is now ON."
+              )
+              : backgroundText(
+                "notifications",
+                "captureDisabledMessage",
+                "Automatic download capture is now OFF."
+              )
+          );
+        })
+        .catch(() => {});
+    }
+  });
+}
+
 if (chrome.alarms?.onAlarm?.addListener) {
   chrome.alarms.onAlarm.addListener(alarm => {
     if (alarm.name === PENDING_CAPTURE_RECOVERY_ALARM) {
       void recoverPendingCaptures();
+    } else if (alarm.name === STATUS_BADGE_ALARM) {
+      void syncActionBadgeFromDesktop();
     }
   });
 }

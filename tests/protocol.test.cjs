@@ -771,3 +771,63 @@ test("signs X-Firelink-Client-Nonce on /ping and falls back to legacy on 403", a
     global.fetch = originalFetch;
   }
 });
+
+test("fetchDesktopStatus and sendDesktopControl require protocol v8 and return null gracefully on v7", async () => {
+  const originalFetch = global.fetch;
+  const { fetchDesktopStatus, sendDesktopControl } = loadProtocol();
+  let controlAction = null;
+
+  global.fetch = async (url, options = {}) => {
+    if (url.endsWith("/ping")) {
+      if (url === "http://127.0.0.1:6412/ping") {
+        return firelinkResponseForRequest(url, options, { protocolVersion: 8 });
+      }
+      throw new TypeError("Connection refused");
+    }
+    if (url.endsWith("/status")) {
+      const response = await firelinkResponseForRequest(url, options, { protocolVersion: 8 });
+      const headers = new Headers(response.headers);
+      headers.set("Content-Type", "application/json");
+      return new Response(JSON.stringify({
+        activeCount: 1,
+        queuedCount: 0,
+        completedCount: 3,
+        totalDownloadSpeedBps: 1_048_576,
+        totalUploadSpeedBps: 0,
+        speedLimit: "",
+        activeTransfers: []
+      }), { status: 200, headers });
+    }
+    if (url.endsWith("/control")) {
+      controlAction = JSON.parse(options.body).action;
+      return firelinkResponseForRequest(url, options, { protocolVersion: 8 });
+    }
+    throw new TypeError("Unexpected URL");
+  };
+
+  try {
+    const status = await fetchDesktopStatus("secret");
+    assert.equal(status.activeCount, 1);
+    assert.equal(status.totalDownloadSpeedBps, 1_048_576);
+
+    await sendDesktopControl("secret", "pause-all");
+    assert.equal(controlAction, "pause-all");
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  // Older protocol v7 desktop returns null without throwing
+  const v7Protocol = loadProtocol();
+  global.fetch = async (url, options = {}) => {
+    if (url === "http://127.0.0.1:6412/ping") {
+      return firelinkResponseForRequest(url, options, { protocolVersion: 7 });
+    }
+    throw new TypeError("Connection refused");
+  };
+  try {
+    const status = await v7Protocol.fetchDesktopStatus("secret");
+    assert.equal(status, null);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

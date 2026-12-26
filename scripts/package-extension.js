@@ -73,6 +73,7 @@ function buildSafariPrototype(outputRoot = path.join(rootDir, "dist")) {
   delete manifest.browser_specific_settings;
   delete manifest.content_scripts;
   delete manifest.options_ui;
+  delete manifest.commands;
   manifest.background = {
     ...(manifest.background || {}),
     persistent: false

@@ -263,6 +263,23 @@ function createBackgroundContext(signedFetch, options = {}) {
     notifications: {
       create(...args) { createdNotifications.push(args); }
     },
+    action: {
+      setBadgeText(details, callback) {
+        listeners.badgeTexts ||= [];
+        listeners.badgeTexts.push(details.text);
+        callback?.();
+      },
+      setBadgeBackgroundColor(details, callback) {
+        listeners.badgeColors ||= [];
+        listeners.badgeColors.push(details.color);
+        callback?.();
+      }
+    },
+    commands: {
+      onCommand: {
+        addListener(listener) { listeners.command = listener; }
+      }
+    },
     runtime: {
       lastError: null,
       onInstalled: {
@@ -7059,4 +7076,74 @@ test("isValidMagnetURL rejects trailing empty hash fragments and accepts trimmed
     vm.runInContext('normalizeURL("magnet:?xt=urn:btih:%200123456789abcdef0123456789abcdef01234567%20") !== null', fixture.context),
     true
   );
+});
+
+test("automatic capture sends nzb: true with protocol v8 for .nzb downloads", async () => {
+  let captured = null;
+  const fixture = createBackgroundContext(async (path, _token, request) => {
+    captured = { path, request };
+    return { ok: true };
+  });
+
+  await fixture.listeners.downloadCreated({
+    id: 901,
+    url: "https://indexer.example/releases/linux-distro.nzb",
+    referrer: "https://indexer.example/",
+    filename: "/tmp/linux-distro.nzb",
+    mime: "application/x-nzb"
+  });
+
+  assert.equal(captured?.path, "/download");
+  assert.equal(captured?.request.requiredProtocolVersion, 8);
+  assert.equal(captured?.request.payload.nzb, true);
+  assert.equal(captured?.request.payload.torrent, undefined);
+});
+
+test("keyboard shortcut toggle-capture serializes rapid toggles and blocks content-script callers on popup actions", async () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  await new Promise(resolve => setImmediate(resolve));
+
+  fixture.listeners.command("toggle-capture");
+  fixture.listeners.command("toggle-capture");
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const captureWrites = fixture.storageWrites
+    .filter(write => Object.prototype.hasOwnProperty.call(write, "globalCapture"))
+    .map(write => write.globalCapture);
+  assert.deepEqual(captureWrites, [false, true]);
+
+  // Content-script senders (with sender.tab) must be rejected on popup-only actions.
+  let blockedReply = null;
+  fixture.listeners.message(
+    { action: "syncActionBadge", activeCount: 9 },
+    { tab: { id: 1, url: "https://evil.example/" } },
+    response => { blockedReply = response; }
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(blockedReply)), { ok: false });
+  assert.equal(fixture.listeners.badgeTexts, undefined);
+
+  // Un-observed stream URLs must be rejected by sendObservedMediaStream.
+  let unObservedReply = null;
+  fixture.listeners.message(
+    {
+      action: "sendObservedMediaStream",
+      tabId: 1,
+      pageUrl: "https://video.example/watch",
+      url: "https://cdn.example/unobserved.m3u8"
+    },
+    {},
+    response => { unObservedReply = response; }
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(unObservedReply)), { ok: false });
+
+  let reply = null;
+  fixture.listeners.message({ action: "syncActionBadge", activeCount: 3 }, {}, response => {
+    reply = response;
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(reply)), { ok: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(fixture.listeners.badgeTexts)), ["3"]);
+
+  fixture.listeners.message({ action: "syncActionBadge", activeCount: 0 }, {}, response => {
+    reply = response;
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(fixture.listeners.badgeTexts)), ["3", ""]);
 });

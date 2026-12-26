@@ -184,7 +184,14 @@ body {
 .header-actions {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#exclusions-section[hidden],
+#rules-section[hidden],
+#import-rules-file[hidden] {
+  display: none;
 }
 
 .save-status {

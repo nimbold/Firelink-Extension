@@ -30,6 +30,7 @@ test("rebuilds only the selected browser packages and removes stale Safari files
     assert.equal(manifest.content_scripts, undefined);
     assert.equal(manifest.background.persistent, false);
     assert.equal(manifest.options_ui, undefined);
+    assert.equal(manifest.commands, undefined);
     assert.deepEqual(manifest.permissions, ["contextMenus", "storage", "alarms", "activeTab", "scripting"]);
     assert.equal(fs.existsSync(path.join(safari, "content.js")), true);
   } finally {
@@ -50,6 +51,7 @@ test("builds an installable Safari ZIP with the manifest at the archive root", {
     const manifest = JSON.parse(execFileSync("unzip", ["-p", zip, "manifest.json"], { encoding: "utf8" }));
     assert.equal(manifest.background.persistent, false);
     assert.equal(manifest.options_ui, undefined);
+    assert.equal(manifest.commands, undefined);
     assert.deepEqual(manifest.permissions, ["contextMenus", "storage", "alarms", "activeTab", "scripting"]);
     assert.deepEqual(manifest.host_permissions, ["http://127.0.0.1/*"]);
   } finally {
@@ -74,6 +76,8 @@ test("uses Chromium localization metadata for all supported languages", () => {
     assert.equal(messages.extensionName.message, "Firelink Companion");
     assert.ok(messages.extensionDescription.message.length <= 132);
     assert.ok(messages.extensionDescription.message.length >= 20);
+    assert.ok(messages.commandFetchMedia.message.length >= 8);
+    assert.ok(messages.commandToggleCapture.message.length >= 8);
   }
 });
 
@@ -123,6 +127,10 @@ test("packages Firefox and Chromium load-unpacked directories", () => {
     });
     assert.ok(firefoxManifest.permissions.includes("webRequest"));
     assert.ok(chromiumManifest.permissions.includes("webRequest"));
+    assert.ok(firefoxManifest.commands["fetch-media"]);
+    assert.ok(firefoxManifest.commands["toggle-capture"]);
+    assert.ok(chromiumManifest.commands["fetch-media"]);
+    assert.ok(chromiumManifest.commands["toggle-capture"]);
     assert.equal(firefoxManifest.content_scripts[0].match_origin_as_fallback, true);
     assert.equal(chromiumManifest.content_scripts[0].match_origin_as_fallback, true);
     assert.equal(chromiumManifest.default_locale, "en");

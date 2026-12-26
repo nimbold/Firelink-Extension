@@ -18,9 +18,13 @@
       </div>
       <div class="header-actions">
         <span class="save-status" id="save-status" role="status" aria-live="polite" aria-atomic="true"></span>
+        <button class="secondary-btn" id="export-rules-btn" type="button">Export JSON</button>
+        <button class="secondary-btn" id="import-rules-btn" type="button">Import JSON</button>
+        <input type="file" id="import-rules-file" accept=".json,application/json" hidden>
         <button class="secondary-btn" id="reset-rules-btn" type="button">Reset to defaults</button>
       </div>
     </header>
+    <p class="field-feedback" id="import-export-feedback" role="status" aria-live="polite" hidden></p>
 
     <div class="notice-banner" id="global-capture-notice" hidden>
       <span id="global-capture-notice-text">Automatic download capture is currently off. Turn on "Capture downloads" in the Firelink popup for these rules to take effect.</span>
@@ -102,6 +106,61 @@
         </form>
         <p class="field-feedback" id="domains-feedback" role="status" aria-live="polite" hidden></p>
         <div class="chip-list" id="domains-list"></div>
+      </div>
+    </section>
+
+    <section class="card rules-card" id="exclusions-section" aria-labelledby="exclusions-heading">
+      <div class="section-header">
+        <h2 class="section-title" id="exclusions-heading">Exclusions</h2>
+        <p class="section-desc" id="exclusions-desc">Skip automatic capture for downloads matching any exclusion below.</p>
+      </div>
+
+      <div class="rule-block">
+        <div class="rule-row">
+          <div class="rule-copy">
+            <label class="rule-label" id="exclude-min-size-label" for="exclude-min-size-toggle">Skip small files under</label>
+            <p class="rule-hint" id="exclude-min-size-hint">Downloads smaller than this threshold stay in your browser.</p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="exclude-min-size-toggle" aria-labelledby="exclude-min-size-label">
+            <span class="slider round"></span>
+          </label>
+        </div>
+        <div class="size-controls" id="exclude-min-size-controls">
+          <input type="number" id="exclude-min-size-value" min="0.01" max="1048576" step="any" inputmode="decimal" aria-labelledby="exclude-min-size-label">
+          <select id="exclude-min-size-unit" aria-label="Unit">
+            <option value="KB">KB</option>
+            <option value="MB">MB</option>
+            <option value="GB">GB</option>
+          </select>
+        </div>
+        <p class="field-feedback" id="exclude-min-size-feedback" role="status" aria-live="polite" hidden></p>
+      </div>
+
+      <div class="rule-block">
+        <div class="rule-copy">
+          <label class="rule-label" id="excluded-extensions-label" for="excluded-extensions-input">Excluded file extensions</label>
+          <p class="rule-hint" id="excluded-extensions-hint">Always let your browser handle extensions like pdf, svg, or webp.</p>
+        </div>
+        <form class="token-form" id="excluded-extensions-form">
+          <input type="text" id="excluded-extensions-input" placeholder="pdf, svg, webp" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button class="primary-btn" id="add-excluded-extension-btn" type="submit">Add</button>
+        </form>
+        <p class="field-feedback" id="excluded-extensions-feedback" role="status" aria-live="polite" hidden></p>
+        <div class="chip-list" id="excluded-extensions-list"></div>
+      </div>
+
+      <div class="rule-block">
+        <div class="rule-copy">
+          <label class="rule-label" id="excluded-domains-label" for="excluded-domains-input">Excluded domains</label>
+          <p class="rule-hint" id="excluded-domains-hint">Always let your browser handle downloads from these domains and subdomains.</p>
+        </div>
+        <form class="token-form" id="excluded-domains-form">
+          <input type="text" id="excluded-domains-input" placeholder="docs.google.com, mail.example.com" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button class="primary-btn" id="add-excluded-domain-btn" type="submit">Add</button>
+        </form>
+        <p class="field-feedback" id="excluded-domains-feedback" role="status" aria-live="polite" hidden></p>
+        <div class="chip-list" id="excluded-domains-list"></div>
       </div>
     </section>
 

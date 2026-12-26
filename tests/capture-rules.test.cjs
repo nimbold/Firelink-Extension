@@ -10,7 +10,12 @@ test("normalizes corrupt and partial captureRules payloads defensively", () => {
     minFileSizeValue: 500,
     minFileSizeUnit: "MB",
     extensions: [],
-    domains: []
+    domains: [],
+    excludeMinSizeEnabled: false,
+    excludeMinSizeValue: 1,
+    excludeMinSizeUnit: "MB",
+    excludedExtensions: [],
+    excludedDomains: []
   });
 
   assert.deepEqual(rulesApi.normalizeCaptureRules({
@@ -19,14 +24,24 @@ test("normalizes corrupt and partial captureRules payloads defensively", () => {
     minFileSizeValue: -5,
     minFileSizeUnit: "TB",
     extensions: ["*.DMG", ".tar.gz", "dmg", "bad/ext", ".."],
-    domains: ["https://www.Blender.org/download/", "*.blender.org", "blender.org.", "user@evil.com", "bareword"]
+    domains: ["https://www.Blender.org/download/", "*.blender.org", "blender.org.", "user@evil.com", "bareword"],
+    excludeMinSizeEnabled: true,
+    excludeMinSizeValue: 2.5,
+    excludeMinSizeUnit: "MB",
+    excludedExtensions: [".PDF", "svg"],
+    excludedDomains: ["*.docs.google.com"]
   }), {
     mode: "all",
     minFileSizeEnabled: false,
     minFileSizeValue: 500,
     minFileSizeUnit: "MB",
     extensions: ["dmg", "tar.gz"],
-    domains: ["www.blender.org", "blender.org"]
+    domains: ["www.blender.org", "blender.org"],
+    excludeMinSizeEnabled: true,
+    excludeMinSizeValue: 2.5,
+    excludeMinSizeUnit: "MB",
+    excludedExtensions: ["pdf", "svg"],
+    excludedDomains: ["docs.google.com"]
   });
 });
 
@@ -249,4 +264,95 @@ test("prefers authoritative filename extension over URL path and recognizes torr
     }).matched,
     true
   );
+
+  // NZB MIME matches nzb extension even without .nzb filename
+  assert.equal(
+    rulesApi.matchesCaptureRules({ mode: "rules", extensions: ["nzb"] }, {
+      url: "https://indexer.example/get?id=99",
+      filename: "download",
+      mime: "application/x-nzb",
+      settled: true
+    }).matched,
+    true
+  );
+});
+
+test("applies exclusion rules in Capture All mode and supports JSON export/import", () => {
+  const rules = {
+    mode: "all",
+    excludeMinSizeEnabled: true,
+    excludeMinSizeValue: 5,
+    excludeMinSizeUnit: "MB",
+    excludedExtensions: ["pdf", "svg"],
+    excludedDomains: ["docs.google.com"]
+  };
+
+  assert.deepEqual(
+    rulesApi.matchesCaptureRules(rules, {
+      url: "https://docs.google.com/export/report.zip",
+      filename: "report.zip",
+      hasUsableFilename: true,
+      totalBytes: 20 * 1024 * 1024,
+      settled: true
+    }),
+    { matched: false, definitive: true, reason: "excluded-domain" }
+  );
+
+  assert.deepEqual(
+    rulesApi.matchesCaptureRules(rules, {
+      url: "https://example.com/manual.pdf",
+      filename: "manual.pdf",
+      hasUsableFilename: true,
+      totalBytes: 20 * 1024 * 1024,
+      settled: true
+    }),
+    { matched: false, definitive: true, reason: "excluded-extension" }
+  );
+
+  assert.deepEqual(
+    rulesApi.matchesCaptureRules(rules, {
+      url: "https://example.com/tiny.zip",
+      filename: "tiny.zip",
+      hasUsableFilename: true,
+      totalBytes: 1024 * 1024,
+      settled: true
+    }),
+    { matched: false, definitive: true, reason: "excluded-size" }
+  );
+
+  // Unsettled download with unknown size waits before deciding
+  assert.deepEqual(
+    rulesApi.matchesCaptureRules(rules, {
+      url: "https://example.com/archive.zip",
+      finalUrl: "https://example.com/archive.zip",
+      filename: "archive.zip",
+      hasUsableFilename: true,
+      totalBytes: -1,
+      settled: false
+    }),
+    { matched: false, definitive: false, reason: "pending-metadata" }
+  );
+
+  // Non-excluded large archive captures normally
+  assert.deepEqual(
+    rulesApi.matchesCaptureRules(rules, {
+      url: "https://example.com/archive.zip",
+      filename: "archive.zip",
+      hasUsableFilename: true,
+      totalBytes: 25 * 1024 * 1024,
+      settled: true
+    }),
+    { matched: true, definitive: true, reason: "mode-all" }
+  );
+
+  // JSON export & import round-trip
+  const exported = rulesApi.exportRulesPayload(rules, { "bank.example": true, "other.example": false });
+  assert.equal(exported.version, 1);
+  assert.deepEqual(exported.disabledSites, ["bank.example"]);
+  const imported = rulesApi.parseImportedRulesPayload(JSON.stringify(exported));
+  assert.equal(imported.ok, true);
+  assert.deepEqual(imported.captureRules.excludedExtensions, ["pdf", "svg"]);
+  assert.deepEqual(imported.disabledSites, ["bank.example"]);
+  assert.equal(rulesApi.parseImportedRulesPayload("{invalid").ok, false);
+  assert.equal(rulesApi.parseImportedRulesPayload("{}").ok, false);
 });

@@ -13,7 +13,9 @@ document.addEventListener("DOMContentLoaded", () => {
     normalizeCaptureRules,
     parseExtensionTokens,
     parseDomainTokens,
-    hasActiveCaptureRules
+    hasActiveCaptureRules,
+    exportRulesPayload,
+    parseImportedRulesPayload
   } = globalThis.FirelinkCaptureRules;
 
   const callBrowserApi = (target, methodName, args = []) => {
@@ -49,6 +51,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const optionsTitle = document.getElementById("options-title");
   const optionsSubtitle = document.getElementById("options-subtitle");
   const saveStatus = document.getElementById("save-status");
+  const exportRulesBtn = document.getElementById("export-rules-btn");
+  const importRulesBtn = document.getElementById("import-rules-btn");
+  const importRulesFile = document.getElementById("import-rules-file");
+  const importExportFeedback = document.getElementById("import-export-feedback");
   const resetRulesBtn = document.getElementById("reset-rules-btn");
   const globalCaptureNotice = document.getElementById("global-capture-notice");
   const globalCaptureNoticeText = document.getElementById("global-capture-notice-text");
@@ -87,6 +93,30 @@ document.addEventListener("DOMContentLoaded", () => {
   const addDomainBtn = document.getElementById("add-domain-btn");
   const domainsFeedback = document.getElementById("domains-feedback");
   const domainsList = document.getElementById("domains-list");
+  const exclusionsSection = document.getElementById("exclusions-section");
+  const exclusionsHeading = document.getElementById("exclusions-heading");
+  const exclusionsDesc = document.getElementById("exclusions-desc");
+  const excludeMinSizeLabel = document.getElementById("exclude-min-size-label");
+  const excludeMinSizeHint = document.getElementById("exclude-min-size-hint");
+  const excludeMinSizeToggle = document.getElementById("exclude-min-size-toggle");
+  const excludeMinSizeControls = document.getElementById("exclude-min-size-controls");
+  const excludeMinSizeValueInput = document.getElementById("exclude-min-size-value");
+  const excludeMinSizeUnitSelect = document.getElementById("exclude-min-size-unit");
+  const excludeMinSizeFeedback = document.getElementById("exclude-min-size-feedback");
+  const excludedExtensionsLabel = document.getElementById("excluded-extensions-label");
+  const excludedExtensionsHint = document.getElementById("excluded-extensions-hint");
+  const excludedExtensionsForm = document.getElementById("excluded-extensions-form");
+  const excludedExtensionsInput = document.getElementById("excluded-extensions-input");
+  const addExcludedExtensionBtn = document.getElementById("add-excluded-extension-btn");
+  const excludedExtensionsFeedback = document.getElementById("excluded-extensions-feedback");
+  const excludedExtensionsList = document.getElementById("excluded-extensions-list");
+  const excludedDomainsLabel = document.getElementById("excluded-domains-label");
+  const excludedDomainsHint = document.getElementById("excluded-domains-hint");
+  const excludedDomainsForm = document.getElementById("excluded-domains-form");
+  const excludedDomainsInput = document.getElementById("excluded-domains-input");
+  const addExcludedDomainBtn = document.getElementById("add-excluded-domain-btn");
+  const excludedDomainsFeedback = document.getElementById("excluded-domains-feedback");
+  const excludedDomainsList = document.getElementById("excluded-domains-list");
   const disabledSitesHeading = document.getElementById("disabled-sites-heading");
   const disabledSitesDesc = document.getElementById("disabled-sites-desc");
   const disabledSitesList = document.getElementById("disabled-sites-list");
@@ -111,6 +141,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let siteTogglesMutationQueue = Promise.resolve();
   let saveStatusTimer = null;
   let minSizeInputTimer = null;
+  let excludeMinSizeInputTimer = null;
   let storageLoading = true;
   const storageChangedDuringLoad = new Set();
 
@@ -146,6 +177,7 @@ document.addEventListener("DOMContentLoaded", () => {
   };
 
   const setFieldFeedback = (element, message) => {
+    if (!element) return;
     if (!message) {
       element.textContent = "";
       element.hidden = true;
@@ -181,6 +213,13 @@ document.addEventListener("DOMContentLoaded", () => {
     && a.extensions.every((item, index) => item === b.extensions[index])
     && a.domains.length === b.domains.length
     && a.domains.every((item, index) => item === b.domains[index])
+    && a.excludeMinSizeEnabled === b.excludeMinSizeEnabled
+    && a.excludeMinSizeValue === b.excludeMinSizeValue
+    && a.excludeMinSizeUnit === b.excludeMinSizeUnit
+    && a.excludedExtensions.length === b.excludedExtensions.length
+    && a.excludedExtensions.every((item, index) => item === b.excludedExtensions[index])
+    && a.excludedDomains.length === b.excludedDomains.length
+    && a.excludedDomains.every((item, index) => item === b.excludedDomains[index])
   );
 
   const persistCaptureRules = (nextRules) => {
@@ -293,6 +332,9 @@ document.addEventListener("DOMContentLoaded", () => {
     modeAllOption.dataset.selected = String(!isRulesMode);
     modeRulesOption.dataset.selected = String(isRulesMode);
     rulesSection.hidden = !isRulesMode;
+    if (exclusionsSection) {
+      exclusionsSection.hidden = isRulesMode;
+    }
     emptyRulesWarning.hidden = !isRulesMode || hasActiveCaptureRules(rules);
     globalCaptureNotice.hidden = state.globalCapture === true;
 
@@ -304,6 +346,17 @@ document.addEventListener("DOMContentLoaded", () => {
       minSizeValueInput.value = String(rules.minFileSizeValue);
     }
     minSizeUnitSelect.value = rules.minFileSizeUnit;
+
+    if (excludeMinSizeToggle && excludeMinSizeControls && excludeMinSizeValueInput && excludeMinSizeUnitSelect) {
+      excludeMinSizeToggle.checked = rules.excludeMinSizeEnabled === true;
+      excludeMinSizeControls.dataset.disabled = String(!rules.excludeMinSizeEnabled);
+      excludeMinSizeValueInput.disabled = !rules.excludeMinSizeEnabled;
+      excludeMinSizeUnitSelect.disabled = !rules.excludeMinSizeEnabled;
+      if (document.activeElement !== excludeMinSizeValueInput) {
+        excludeMinSizeValueInput.value = String(rules.excludeMinSizeValue);
+      }
+      excludeMinSizeUnitSelect.value = rules.excludeMinSizeUnit;
+    }
 
     const currentCopy = copy();
     renderChipList(
@@ -333,6 +386,38 @@ document.addEventListener("DOMContentLoaded", () => {
         });
       }
     );
+
+    if (excludedExtensionsList) {
+      renderChipList(
+        excludedExtensionsList,
+        rules.excludedExtensions,
+        currentCopy.noExcludedExtensions,
+        (ext) => `.${ext}`,
+        (ext) => {
+          setFieldFeedback(excludedExtensionsFeedback, "");
+          void persistCaptureRules({
+            ...state.captureRules,
+            excludedExtensions: state.captureRules.excludedExtensions.filter((item) => item !== ext)
+          });
+        }
+      );
+    }
+
+    if (excludedDomainsList) {
+      renderChipList(
+        excludedDomainsList,
+        rules.excludedDomains,
+        currentCopy.noExcludedDomains,
+        (domain) => domain,
+        (domain) => {
+          setFieldFeedback(excludedDomainsFeedback, "");
+          void persistCaptureRules({
+            ...state.captureRules,
+            excludedDomains: state.captureRules.excludedDomains.filter((item) => item !== domain)
+          });
+        }
+      );
+    }
   };
 
   const renderStaticCopy = () => {
@@ -345,6 +430,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     optionsTitle.textContent = currentCopy.title;
     optionsSubtitle.textContent = currentCopy.subtitle;
+    if (exportRulesBtn) exportRulesBtn.textContent = currentCopy.exportRules;
+    if (importRulesBtn) importRulesBtn.textContent = currentCopy.importRules;
     resetRulesBtn.textContent = currentCopy.resetDefaults;
     globalCaptureNoticeText.textContent = currentCopy.globalCaptureOffNotice;
     modeHeading.textContent = currentCopy.modeHeading;
@@ -366,6 +453,19 @@ document.addEventListener("DOMContentLoaded", () => {
     domainsHint.textContent = currentCopy.domainsHint;
     domainsInput.placeholder = currentCopy.domainsPlaceholder;
     addDomainBtn.textContent = currentCopy.add;
+    if (exclusionsHeading) exclusionsHeading.textContent = currentCopy.exclusionsHeading;
+    if (exclusionsDesc) exclusionsDesc.textContent = currentCopy.exclusionsDesc;
+    if (excludeMinSizeLabel) excludeMinSizeLabel.textContent = currentCopy.excludeMinSize;
+    if (excludeMinSizeHint) excludeMinSizeHint.textContent = currentCopy.excludeMinSizeHint;
+    if (excludeMinSizeUnitSelect) excludeMinSizeUnitSelect.setAttribute("aria-label", currentCopy.sizeUnit);
+    if (excludedExtensionsLabel) excludedExtensionsLabel.textContent = currentCopy.excludedExtensions;
+    if (excludedExtensionsHint) excludedExtensionsHint.textContent = currentCopy.excludedExtensionsHint;
+    if (excludedExtensionsInput) excludedExtensionsInput.placeholder = currentCopy.excludedExtensionsPlaceholder;
+    if (addExcludedExtensionBtn) addExcludedExtensionBtn.textContent = currentCopy.add;
+    if (excludedDomainsLabel) excludedDomainsLabel.textContent = currentCopy.excludedDomains;
+    if (excludedDomainsHint) excludedDomainsHint.textContent = currentCopy.excludedDomainsHint;
+    if (excludedDomainsInput) excludedDomainsInput.placeholder = currentCopy.excludedDomainsPlaceholder;
+    if (addExcludedDomainBtn) addExcludedDomainBtn.textContent = currentCopy.add;
     disabledSitesHeading.textContent = currentCopy.disabledSitesHeading;
     disabledSitesDesc.textContent = currentCopy.disabledSitesDesc;
     manualNote.textContent = currentCopy.manualNote;
@@ -510,13 +610,212 @@ document.addEventListener("DOMContentLoaded", () => {
   resetRulesBtn.addEventListener("click", () => {
     clearTimeout(minSizeInputTimer);
     minSizeInputTimer = null;
+    clearTimeout(excludeMinSizeInputTimer);
+    excludeMinSizeInputTimer = null;
     setFieldFeedback(minSizeFeedback, "");
     setFieldFeedback(extensionsFeedback, "");
     setFieldFeedback(domainsFeedback, "");
+    setFieldFeedback(excludeMinSizeFeedback, "");
+    setFieldFeedback(excludedExtensionsFeedback, "");
+    setFieldFeedback(excludedDomainsFeedback, "");
+    setFieldFeedback(importExportFeedback, "");
     extensionsInput.value = "";
     domainsInput.value = "";
+    if (excludedExtensionsInput) excludedExtensionsInput.value = "";
+    if (excludedDomainsInput) excludedDomainsInput.value = "";
     void persistCaptureRules(DEFAULT_CAPTURE_RULES);
   });
+
+  const commitExcludeMinSizeValue = () => {
+    if (!excludeMinSizeValueInput) return;
+    clearTimeout(excludeMinSizeInputTimer);
+    excludeMinSizeInputTimer = null;
+    const raw = excludeMinSizeValueInput.value.trim();
+    const parsed = Number(raw);
+    if (!raw || !Number.isFinite(parsed) || parsed <= 0 || parsed > MAX_MIN_FILE_SIZE_VALUE) {
+      setFieldFeedback(excludeMinSizeFeedback, copy().invalidFileSize);
+      excludeMinSizeValueInput.value = String(state.captureRules.excludeMinSizeValue);
+      return;
+    }
+    setFieldFeedback(excludeMinSizeFeedback, "");
+    const rounded = Math.round(parsed * 100) / 100;
+    if (rounded === state.captureRules.excludeMinSizeValue) {
+      excludeMinSizeValueInput.value = String(rounded);
+      return;
+    }
+    void persistCaptureRules({
+      ...state.captureRules,
+      excludeMinSizeValue: rounded
+    });
+  };
+
+  if (excludeMinSizeToggle) {
+    excludeMinSizeToggle.addEventListener("change", () => {
+      setFieldFeedback(excludeMinSizeFeedback, "");
+      void persistCaptureRules({
+        ...state.captureRules,
+        excludeMinSizeEnabled: excludeMinSizeToggle.checked === true
+      });
+    });
+  }
+
+  if (excludeMinSizeValueInput) {
+    excludeMinSizeValueInput.addEventListener("input", () => {
+      clearTimeout(excludeMinSizeInputTimer);
+      const raw = excludeMinSizeValueInput.value.trim();
+      const parsed = Number(raw);
+      if (!raw || !Number.isFinite(parsed) || parsed <= 0 || parsed > MAX_MIN_FILE_SIZE_VALUE) {
+        return;
+      }
+      setFieldFeedback(excludeMinSizeFeedback, "");
+      const rounded = Math.round(parsed * 100) / 100;
+      if (rounded === state.captureRules.excludeMinSizeValue) return;
+      excludeMinSizeInputTimer = setTimeout(() => {
+        excludeMinSizeInputTimer = null;
+        if (state.captureRules.excludeMinSizeEnabled !== true) return;
+        void persistCaptureRules({
+          ...state.captureRules,
+          excludeMinSizeValue: rounded
+        });
+      }, 350);
+    });
+    excludeMinSizeValueInput.addEventListener("change", commitExcludeMinSizeValue);
+    excludeMinSizeValueInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") commitExcludeMinSizeValue();
+    });
+  }
+
+  if (excludeMinSizeUnitSelect) {
+    excludeMinSizeUnitSelect.addEventListener("change", () => {
+      void persistCaptureRules({
+        ...state.captureRules,
+        excludeMinSizeUnit: excludeMinSizeUnitSelect.value
+      });
+    });
+  }
+
+  if (excludedExtensionsForm && excludedExtensionsInput) {
+    excludedExtensionsForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const { valid, invalid } = parseExtensionTokens(excludedExtensionsInput.value);
+      if (valid.length === 0) {
+        setFieldFeedback(
+          excludedExtensionsFeedback,
+          invalid.length > 0 ? copy().invalidExtensions : ""
+        );
+        return;
+      }
+      const merged = Array.from(new Set([...state.captureRules.excludedExtensions, ...valid]))
+        .slice(0, MAX_CAPTURE_RULE_ITEMS);
+      excludedExtensionsInput.value = "";
+      setFieldFeedback(
+        excludedExtensionsFeedback,
+        invalid.length > 0 ? copy().someInvalidExtensions : ""
+      );
+      void persistCaptureRules({
+        ...state.captureRules,
+        excludedExtensions: merged
+      });
+    });
+  }
+
+  if (excludedDomainsForm && excludedDomainsInput) {
+    excludedDomainsForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const { valid, invalid } = parseDomainTokens(excludedDomainsInput.value);
+      if (valid.length === 0) {
+        setFieldFeedback(
+          excludedDomainsFeedback,
+          invalid.length > 0 ? copy().invalidDomains : ""
+        );
+        return;
+      }
+      const merged = Array.from(new Set([...state.captureRules.excludedDomains, ...valid]))
+        .slice(0, MAX_CAPTURE_RULE_ITEMS);
+      excludedDomainsInput.value = "";
+      setFieldFeedback(
+        excludedDomainsFeedback,
+        invalid.length > 0 ? copy().someInvalidDomains : ""
+      );
+      void persistCaptureRules({
+        ...state.captureRules,
+        excludedDomains: merged
+      });
+    });
+  }
+
+  if (exportRulesBtn && typeof exportRulesPayload === "function") {
+    exportRulesBtn.addEventListener("click", () => {
+      const payload = exportRulesPayload(state.captureRules, state.siteToggles);
+      const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+      if (typeof Blob === "function" && typeof URL?.createObjectURL === "function") {
+        const blob = new Blob([serialized], { type: "application/json" });
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = "firelink-capture-rules.json";
+        link.style.display = "none";
+        document.body?.appendChild?.(link);
+        link.click?.();
+        link.remove?.();
+        setTimeout(() => URL.revokeObjectURL?.(objectUrl), 1000);
+      }
+      setFieldFeedback(importExportFeedback, copy().exportSuccess);
+    });
+  }
+
+  if (importRulesBtn && importRulesFile && typeof parseImportedRulesPayload === "function") {
+    importRulesBtn.addEventListener("click", () => {
+      importRulesFile.value = "";
+      importRulesFile.click?.();
+    });
+    importRulesFile.addEventListener("change", () => {
+      const file = importRulesFile.files?.[0];
+      if (!file || typeof file.text !== "function") return;
+      if (typeof file.size === "number" && file.size > 1_048_576) {
+        setFieldFeedback(importExportFeedback, copy().importInvalid);
+        return;
+      }
+      void file.text().then(async (rawText) => {
+        const parsed = parseImportedRulesPayload(rawText);
+        if (!parsed.ok) {
+          setFieldFeedback(importExportFeedback, copy().importInvalid);
+          return;
+        }
+        const rulesResult = await persistCaptureRules(parsed.captureRules);
+        if (!rulesResult.ok) {
+          setFieldFeedback(importExportFeedback, catalog().saveFailed);
+          return;
+        }
+        if (Array.isArray(parsed.disabledSites)) {
+          const nextSiteToggles = {};
+          for (const host of parsed.disabledSites) {
+            nextSiteToggles[host] = true;
+          }
+          await new Promise((resolve) => {
+            siteTogglesMutationQueue = siteTogglesMutationQueue
+              .catch(() => {})
+              .then(async () => {
+                const siteResult = await callBrowserApi(
+                  chrome.storage.local,
+                  "set",
+                  [{ siteToggles: nextSiteToggles }]
+                );
+                if (siteResult.ok) {
+                  persistedSiteToggles = { ...nextSiteToggles };
+                  state.siteToggles = { ...nextSiteToggles };
+                  renderDisabledSites();
+                }
+              })
+              .finally(resolve);
+          });
+        }
+        setFieldFeedback(importExportFeedback, copy().importSuccess);
+      }).catch(() => {
+        setFieldFeedback(importExportFeedback, copy().importInvalid);
+      });
+    });
+  }
 
   const onSystemThemeChange = () => {
     if (state.theme === "system") {
@@ -547,6 +846,8 @@ document.addEventListener("DOMContentLoaded", () => {
       if (activeCaptureRulesWrites === 0) {
         clearTimeout(minSizeInputTimer);
         minSizeInputTimer = null;
+        clearTimeout(excludeMinSizeInputTimer);
+        excludeMinSizeInputTimer = null;
         captureRulesMutationId += 1;
         state.captureRules = cloneCaptureRules(persistedCaptureRules);
         renderRulesState();

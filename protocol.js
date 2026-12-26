@@ -19,6 +19,7 @@
   // Remote torrent and magnet payloads opt into version 5, while browser-local
   // torrent bytes require version 6 at the signed request boundary.
   const PROTOCOL_VERSION = 4;
+  const STATUS_PROTOCOL_VERSION = 8;
   const DISCOVERY_TIMEOUT_MS = 750;
   const REQUEST_TIMEOUT_MS = 5000;
 
@@ -381,6 +382,33 @@
     }
   }
 
+  async function fetchDesktopStatus(token) {
+    try {
+      const response = await signedFetch("/status", token, {
+        method: "GET",
+        requiredProtocolVersion: STATUS_PROTOCOL_VERSION,
+        timeoutMs: 2500
+      });
+      const data = await response.json();
+      return data && typeof data === "object" ? data : null;
+    } catch (error) {
+      if (error instanceof FirelinkRequestError && error.status === 426) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async function sendDesktopControl(token, action) {
+    const response = await signedFetch("/control", token, {
+      method: "POST",
+      payload: { action },
+      requiredProtocolVersion: STATUS_PROTOCOL_VERSION,
+      timeoutMs: 4000
+    });
+    return response;
+  }
+
   const api = {
     START_PORT,
     END_PORT,
@@ -393,11 +421,14 @@
     SERVER_SESSION_HEADER,
     SESSION_BINDING_HEADER,
     PROTOCOL_VERSION,
+    STATUS_PROTOCOL_VERSION,
     FirelinkRequestError,
     generateHMAC,
     generateServerProof,
     protocolVersion,
-    signedFetch
+    signedFetch,
+    fetchDesktopStatus,
+    sendDesktopControl
   };
 
   root.FirelinkProtocol = api;

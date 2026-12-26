@@ -56,6 +56,7 @@ function createOptionsFixture({ initialStorage = {}, rejectStorageSet = false } 
 
   const ids = [
     "options-title", "options-subtitle", "save-status", "reset-rules-btn",
+    "export-rules-btn", "import-rules-btn", "import-rules-file", "import-export-feedback",
     "global-capture-notice", "global-capture-notice-text", "mode-heading",
     "mode-all-option", "mode-rules-option", "mode-all", "mode-rules",
     "mode-all-title", "mode-all-desc", "mode-rules-title", "mode-rules-desc",
@@ -66,6 +67,15 @@ function createOptionsFixture({ initialStorage = {}, rejectStorageSet = false } 
     "extensions-input", "add-extension-btn", "extensions-feedback", "extensions-list",
     "domains-label", "domains-hint", "domains-form", "domains-input",
     "add-domain-btn", "domains-feedback", "domains-list",
+    "exclusions-section", "exclusions-heading", "exclusions-desc",
+    "exclude-min-size-label", "exclude-min-size-hint", "exclude-min-size-toggle",
+    "exclude-min-size-controls", "exclude-min-size-value", "exclude-min-size-unit",
+    "exclude-min-size-feedback", "excluded-extensions-label", "excluded-extensions-hint",
+    "excluded-extensions-form", "excluded-extensions-input", "add-excluded-extension-btn",
+    "excluded-extensions-feedback", "excluded-extensions-list",
+    "excluded-domains-label", "excluded-domains-hint", "excluded-domains-form",
+    "excluded-domains-input", "add-excluded-domain-btn", "excluded-domains-feedback",
+    "excluded-domains-list",
     "disabled-sites-heading", "disabled-sites-desc", "disabled-sites-list",
     "manual-note"
   ];
@@ -280,4 +290,35 @@ test("options page debounces file size edits and skips redundant duplicate write
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(fixture.storageState.captureRules.minFileSizeValue, 250);
   assert.equal(fixture.storageWrites.length, 1);
+});
+
+test("options page manages exclusions in Capture All mode and imports JSON backups", async () => {
+  const fixture = createOptionsFixture();
+  await fixture.ready;
+
+  assert.equal(fixture.elements.get("exclusions-section").hidden, false);
+  fixture.elements.get("excluded-extensions-input").value = "pdf, svg";
+  fixture.elements.get("excluded-extensions-form").listeners.submit({ preventDefault() {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(fixture.storageState.captureRules.excludedExtensions, ["pdf", "svg"]);
+
+  const fileInput = fixture.elements.get("import-rules-file");
+  fileInput.files = [{
+    text: async () => JSON.stringify({
+      version: 1,
+      captureRules: {
+        mode: "rules",
+        extensions: ["iso", "nzb"],
+        domains: ["releases.example"]
+      },
+      disabledSites: ["docs.example"]
+    })
+  }];
+  fileInput.listeners.change();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+
+  assert.equal(fixture.storageState.captureRules.mode, "rules");
+  assert.deepEqual(JSON.parse(JSON.stringify(fixture.storageState.captureRules.extensions)), ["iso", "nzb"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(fixture.storageState.siteToggles)), { "docs.example": true });
+  assert.equal(fixture.elements.get("exclusions-section").hidden, true);
 });

@@ -4,5 +4,11 @@
   },
   "extensionDescription": {
     "message": "Отправляйте загрузки, ссылки и страницы с медиа из браузера в настольный менеджер загрузок Firelink."
+  },
+  "commandFetchMedia": {
+    "message": "Получить медиа из активной вкладки через Firelink"
+  },
+  "commandToggleCapture": {
+    "message": "Переключить автоматический перехват загрузок в Firelink"
   }
 }

@@ -4,5 +4,11 @@
   },
   "extensionDescription": {
     "message": "שליחת הורדות, קישורים ודפי מדיה מהדפדפן אל מנהל ההורדות למחשב Firelink."
+  },
+  "commandFetchMedia": {
+    "message": "איתור מדיה מהלשונית הפעילה עם Firelink"
+  },
+  "commandToggleCapture": {
+    "message": "הפעלה או השבתה של לכידת הורדות אוטומטית ב־Firelink"
   }
 }

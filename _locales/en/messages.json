@@ -4,5 +4,11 @@
   },
   "extensionDescription": {
     "message": "Send browser downloads, links, and media pages to the Firelink desktop download manager."
+  },
+  "commandFetchMedia": {
+    "message": "Fetch media from the active tab with Firelink"
+  },
+  "commandToggleCapture": {
+    "message": "Toggle automatic download capture in Firelink"
   }
 }
