@@ -554,9 +554,13 @@
     }
     const rawRules = parsed.captureRules && typeof parsed.captureRules === "object" && !Array.isArray(parsed.captureRules)
       ? parsed.captureRules
-      : ("mode" in parsed || "extensions" in parsed || "domains" in parsed
-          || "excludedExtensions" in parsed || "excludedDomains" in parsed
-          || "minFileSizeEnabled" in parsed || "excludeMinSizeEnabled" in parsed)
+      : (Object.prototype.hasOwnProperty.call(parsed, "mode")
+          || Object.prototype.hasOwnProperty.call(parsed, "extensions")
+          || Object.prototype.hasOwnProperty.call(parsed, "domains")
+          || Object.prototype.hasOwnProperty.call(parsed, "excludedExtensions")
+          || Object.prototype.hasOwnProperty.call(parsed, "excludedDomains")
+          || Object.prototype.hasOwnProperty.call(parsed, "minFileSizeEnabled")
+          || Object.prototype.hasOwnProperty.call(parsed, "excludeMinSizeEnabled"))
       ? parsed
       : null;
     if (!rawRules) {
@@ -568,7 +572,10 @@
       disabledSites = parseDomainTokens(parsed.disabledSites).valid;
     } else if (parsed.siteToggles && typeof parsed.siteToggles === "object" && !Array.isArray(parsed.siteToggles)) {
       disabledSites = parseDomainTokens(
-        Object.keys(parsed.siteToggles).filter(host => parsed.siteToggles[host] === true)
+        Object.keys(parsed.siteToggles).filter(
+          host => Object.prototype.hasOwnProperty.call(parsed.siteToggles, host)
+            && parsed.siteToggles[host] === true
+        )
       ).valid;
     }
     return {

@@ -7147,3 +7147,85 @@ test("keyboard shortcut toggle-capture serializes rapid toggles and blocks conte
   });
   assert.deepEqual(JSON.parse(JSON.stringify(fixture.listeners.badgeTexts)), ["3", ""]);
 });
+
+test("exclusion min-size rule waits for totalBytes after immediate filename and excludes small files", async () => {
+  let handoffs = 0;
+  const fixture = createBackgroundContext(async () => {
+    handoffs += 1;
+    return { ok: true };
+  }, {
+    settings: {
+      captureRules: {
+        mode: "all",
+        excludeMinSizeEnabled: true,
+        excludeMinSizeValue: 5,
+        excludeMinSizeUnit: "MB"
+      }
+    }
+  });
+
+  const capturePromise = fixture.listeners.downloadCreated({
+    id: 951,
+    url: "https://files.example/small-archive.zip",
+    finalUrl: "https://files.example/small-archive.zip",
+    referrer: "https://files.example/",
+    filename: "/tmp/small-archive.zip",
+    totalBytes: -1,
+    fileSize: -1
+  });
+
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(handoffs, 0);
+
+  fixture.listeners.downloadChanged({
+    id: 951,
+    totalBytes: { current: 512 * 1024 }
+  });
+
+  await capturePromise;
+  assert.equal(handoffs, 0);
+  assert.ok(
+    fixture.downloadActions.some(([action, id]) => action === "resume" && id === 951),
+    "excluded small download must be resumed in the browser"
+  );
+});
+
+test("popup background handlers reject non-extension URLs and missing pageUrl on stream messages", () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  fixture.context.chrome.runtime.id = "firelink-ext-id";
+  fixture.context.chrome.runtime.getURL = (suffix = "") => `chrome-extension://firelink-ext-id/${suffix}`;
+
+  vm.runInContext(
+    `recordObservedMediaCandidate(
+      { tabId: 42, pageURL: "https://video.example/watch?v=1", canonicalURL: "https://video.example/watch?v=1" },
+      { url: "https://cdn.example/master.m3u8", kind: "hls", referer: "https://video.example/watch?v=1", headers: [], sequence: 1 }
+    )`,
+    fixture.context
+  );
+
+  // Non-extension sender URL without sender.tab must still be rejected.
+  let foreignUrlReply = null;
+  fixture.listeners.message(
+    { action: "syncActionBadge", activeCount: 4 },
+    { id: "firelink-ext-id", url: "https://untrusted.example/frame" },
+    response => { foreignUrlReply = response; }
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(foreignUrlReply)), { ok: false });
+
+  // Omitting pageUrl must not return or send observed streams.
+  let missingPageStreams = null;
+  fixture.listeners.message(
+    { action: "getObservedMediaStreams", tabId: 42 },
+    { id: "firelink-ext-id", url: "chrome-extension://firelink-ext-id/popup/popup.html" },
+    response => { missingPageStreams = response; }
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(missingPageStreams)), { ok: true, streams: [] });
+
+  let missingPageSend = null;
+  fixture.listeners.message(
+    { action: "sendObservedMediaStream", tabId: 42, url: "https://cdn.example/master.m3u8" },
+    { id: "firelink-ext-id", url: "chrome-extension://firelink-ext-id/popup/popup.html" },
+    response => { missingPageSend = response; }
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(missingPageSend)), { ok: false });
+});

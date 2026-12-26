@@ -125,6 +125,7 @@ document.addEventListener('DOMContentLoaded', () => {
     pairingExpanded: false,
     saveState: 'idle',
     captureRules: captureRulesApi.normalizeCaptureRules(),
+    savedToken: '',
     desktopStatus: null,
     observedStreams: [],
     sentStreamUrls: new Set()
@@ -135,6 +136,8 @@ document.addEventListener('DOMContentLoaded', () => {
   let connectionRequestId = 0;
   let tokenSaveRequestId = 0;
   let tokenSaveMutation = Promise.resolve();
+  const controlInFlight = new Set();
+  const streamRefreshTimers = new Set();
   let siteToggleMutation = Promise.resolve();
   const settingMutationQueues = new Map();
   const settingMutationIds = new Map();
@@ -447,7 +450,25 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 
   let statusPollActive = false;
+  let badgeSyncedActive = false;
   let controlRefreshTimer = null;
+  const clearStreamRefreshTimers = () => {
+    for (const timer of streamRefreshTimers) {
+      clearTimeout(timer);
+    }
+    streamRefreshTimers.clear();
+  };
+  const syncActionBadgeCount = (activeCount, { force = false } = {}) => {
+    const normalized = Number.isFinite(activeCount) && activeCount > 0 ? Math.trunc(activeCount) : 0;
+    if (!force && normalized === 0 && !badgeSyncedActive) {
+      return;
+    }
+    badgeSyncedActive = normalized > 0;
+    void callBrowserApi(chrome.runtime, 'sendMessage', [{
+      action: 'syncActionBadge',
+      activeCount: normalized
+    }]);
+  };
   const stopDesktopStatusPolling = () => {
     statusPollActive = false;
     if (statusPollTimer !== null) {
@@ -458,6 +479,7 @@ document.addEventListener('DOMContentLoaded', () => {
       clearTimeout(controlRefreshTimer);
       controlRefreshTimer = null;
     }
+    clearStreamRefreshTimers();
   };
 
   const scheduleNextDesktopStatusPoll = () => {
@@ -473,11 +495,28 @@ document.addEventListener('DOMContentLoaded', () => {
     }, 2500);
   };
 
+  const applyDesktopStatusFailure = (error) => {
+    state.desktopStatus = null;
+    stopDesktopStatusPolling();
+    syncActionBadgeCount(0);
+    if (error?.serverReached && error.status === 403) {
+      state.connection = 'invalid';
+      setPairingExpanded(true);
+    } else if (error?.serverReached && error.status === 503) {
+      state.connection = 'starting';
+    } else {
+      state.connection = 'offline';
+    }
+    renderConnection();
+    renderPairing();
+    renderDesktopStatus();
+  };
+
   const refreshDesktopStatus = async () => {
     if (!transfersCard || typeof FirelinkProtocol?.fetchDesktopStatus !== 'function') {
       return;
     }
-    const token = tokenInput.value.trim();
+    const token = state.savedToken || tokenInput.value.trim();
     if (!token || state.connection !== 'connected') {
       state.desktopStatus = null;
       renderDesktopStatus();
@@ -490,10 +529,7 @@ document.addEventListener('DOMContentLoaded', () => {
       state.desktopStatus = status;
       renderDesktopStatus();
       if (status) {
-        void callBrowserApi(chrome.runtime, 'sendMessage', [{
-          action: 'syncActionBadge',
-          activeCount: Number(status.activeCount) || 0
-        }]);
+        syncActionBadgeCount(Number(status.activeCount) || 0, { force: true });
         scheduleNextDesktopStatusPoll();
       } else {
         // Older desktop (< protocol v8): hide card without re-polling.
@@ -501,19 +537,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     } catch (error) {
       if (reqId !== statusRequestId) return;
-      state.desktopStatus = null;
-      stopDesktopStatusPolling();
-      if (error?.serverReached && error.status === 403) {
-        state.connection = 'invalid';
-        setPairingExpanded(true);
-      } else if (error?.serverReached && error.status === 503) {
-        state.connection = 'starting';
-      } else {
-        state.connection = 'offline';
-      }
-      renderConnection();
-      renderPairing();
-      renderDesktopStatus();
+      applyDesktopStatusFailure(error);
     }
   };
 
@@ -526,9 +550,21 @@ document.addEventListener('DOMContentLoaded', () => {
     void refreshDesktopStatus();
   };
 
+  const controlButtonForAction = (action) => {
+    if (action === 'pause-all') return pauseAllBtn;
+    if (action === 'resume-all') return resumeAllBtn;
+    if (action === 'open-app') return openAppBtn;
+    if (action === 'toggle-speed-limit') return speedLimitPill;
+    return null;
+  };
+
   const runDesktopControl = async (action) => {
-    const token = tokenInput.value.trim();
+    const token = state.savedToken || tokenInput.value.trim();
     if (!token || typeof FirelinkProtocol?.sendDesktopControl !== 'function') return;
+    if (controlInFlight.has(action)) return;
+    controlInFlight.add(action);
+    const btn = controlButtonForAction(action);
+    if (btn) btn.disabled = true;
     try {
       await FirelinkProtocol.sendDesktopControl(token, action);
       if (statusPollActive) {
@@ -539,7 +575,16 @@ document.addEventListener('DOMContentLoaded', () => {
         }, 350);
       }
     } catch (error) {
-      // Ignore transient control errors when desktop goes offline.
+      applyDesktopStatusFailure(error);
+    } finally {
+      controlInFlight.delete(action);
+      if (btn) {
+        if (action === 'pause-all') {
+          btn.disabled = (Number(state.desktopStatus?.activeCount) || 0) === 0;
+        } else {
+          btn.disabled = false;
+        }
+      }
     }
   };
 
@@ -701,16 +746,21 @@ document.addEventListener('DOMContentLoaded', () => {
     renderPairing();
 
     if (!token) {
+      stopDesktopStatusPolling();
+      state.desktopStatus = null;
+      syncActionBadgeCount(0);
       state.connection = 'setup';
       setPairingExpanded(true);
       renderConnection();
       renderPairing();
+      renderDesktopStatus();
       return;
     }
 
     try {
       await FirelinkProtocol.signedFetch("/ping", token);
       if (!isCurrentRequest()) return;
+      state.savedToken = token;
       state.connection = 'connected';
       setPairingExpanded(false);
       startDesktopStatusPolling();
@@ -718,6 +768,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!isCurrentRequest()) return;
       stopDesktopStatusPolling();
       state.desktopStatus = null;
+      syncActionBadgeCount(0);
       renderDesktopStatus();
       if (error?.serverReached && error.status === 403) {
         state.connection = 'invalid';
@@ -762,6 +813,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const tab = tabs.length > 0 && tabs[0]?.url ? tabs[0] : null;
       if (state.activeTab?.url !== tab?.url) {
         state.sentStreamUrls.clear();
+        clearStreamRefreshTimers();
       }
       setMediaStatusForTab(tab);
       loadObservedStreams(tab);
@@ -798,6 +850,9 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       settled = true;
       state.saveState = success ? 'saved' : 'error';
+      if (success) {
+        state.savedToken = token;
+      }
       renderStaticCopy();
       if (success) {
         void checkConnection();
@@ -907,12 +962,14 @@ document.addEventListener('DOMContentLoaded', () => {
       const clickedTab = state.activeTab;
       state.media = 'opened';
       renderMediaStatus();
-      setTimeout(() => {
-        if (state.activeTab === clickedTab) loadObservedStreams(clickedTab);
-      }, 900);
-      setTimeout(() => {
-        if (state.activeTab === clickedTab) loadObservedStreams(clickedTab);
-      }, 2500);
+      clearStreamRefreshTimers();
+      for (const delay of [900, 2500, 4500]) {
+        const timer = setTimeout(() => {
+          streamRefreshTimers.delete(timer);
+          if (state.activeTab === clickedTab) loadObservedStreams(clickedTab);
+        }, delay);
+        streamRefreshTimers.add(timer);
+      }
       setTimeout(() => setMediaStatusForTab(state.activeTab), 8000);
     });
   });
@@ -1025,12 +1082,15 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     const extensionTokenChange = changes.extensionToken;
-    if (extensionTokenChange && typeof extensionTokenChange === 'object'
-      && document.activeElement !== tokenInput) {
-      tokenInput.value = typeof extensionTokenChange.newValue === 'string'
-        ? extensionTokenChange.newValue
+    if (extensionTokenChange && typeof extensionTokenChange === 'object') {
+      const nextToken = typeof extensionTokenChange.newValue === 'string'
+        ? extensionTokenChange.newValue.trim()
         : '';
-      void checkConnection();
+      state.savedToken = nextToken;
+      if (document.activeElement !== tokenInput) {
+        tokenInput.value = nextToken;
+        void checkConnection();
+      }
     }
   };
 
@@ -1059,6 +1119,7 @@ document.addEventListener('DOMContentLoaded', () => {
       tokenInput.value = typeof result.extensionToken === 'string'
         ? result.extensionToken
         : '';
+      state.savedToken = tokenInput.value.trim();
     }
     if (!storageChangedDuringLoad.has('language')) {
       persistedSettings.language = normalizeLanguagePreference(result.language);

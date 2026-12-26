@@ -647,6 +647,11 @@ input:checked + .slider:before {
   cursor: pointer;
 }
 
+.speed-limit-pill:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .speed-limit-pill[data-limited="true"] {
   border-color: var(--accent);
   background: var(--accent-soft);
@@ -726,9 +731,14 @@ input:checked + .slider:before {
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
-.mini-action-btn:hover {
+.mini-action-btn:hover:not(:disabled) {
   border-color: var(--row-border-hover);
   background: var(--row-bg-hover);
+}
+
+.mini-action-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .stream-row {

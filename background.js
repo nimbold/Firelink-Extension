@@ -82,6 +82,7 @@ let launchSession = null;
 let launchCleanup = Promise.resolve();
 let toggleCaptureMutation = Promise.resolve();
 const pendingDownloadFilenameWaits = new Map();
+const pendingDownloadMetadataWaits = new Map();
 let pendingCaptureMutation = Promise.resolve();
 let pendingCaptureRecovery = null;
 const activeAutomaticCaptures = new Map();
@@ -1103,15 +1104,12 @@ function recordObservedMediaCandidate(session, candidate) {
 
 function getObservedMediaStreamsForTab(tabId, pageUrl) {
   const normalizedTabId = mediaDiscoveryTabId(tabId);
-  if (normalizedTabId === null) {
+  const canonical = normalizePageMediaURL(pageUrl);
+  if (normalizedTabId === null || !canonical) {
     return [];
   }
   const bucket = recentObservedMediaByTab.get(normalizedTabId);
-  if (!bucket) {
-    return [];
-  }
-  const canonical = normalizePageMediaURL(pageUrl);
-  if (canonical && bucket.pageUrl !== canonical) {
+  if (!bucket || bucket.pageUrl !== canonical) {
     return [];
   }
   return Array.from(bucket.map.values())
@@ -1136,6 +1134,9 @@ function updateActionBadge(activeCount) {
   }
   if (normalizedCount > 0 && chrome.action?.setBadgeBackgroundColor) {
     void callExtensionApi(chrome.action, "setBadgeBackgroundColor", [{ color: "#ff7a1a" }]);
+  }
+  if (normalizedCount > 0 && chrome.action?.setBadgeTextColor) {
+    void callExtensionApi(chrome.action, "setBadgeTextColor", [{ color: "#ffffff" }]);
   }
   if (chrome.alarms?.create && chrome.alarms?.clear) {
     if (normalizedCount > 0) {
@@ -1168,10 +1169,21 @@ function isExtensionPageSender(sender) {
   if (!sender || typeof sender !== "object") {
     return true;
   }
-  if (sender.tab) {
+  if (chrome.runtime?.id && sender.id && sender.id !== chrome.runtime.id) {
     return false;
   }
-  if (sender.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
+  const extensionOrigin = typeof chrome.runtime?.getURL === "function"
+    ? chrome.runtime.getURL("")
+    : "";
+  const hasVerifiedExtensionUrl = Boolean(
+    extensionOrigin
+    && typeof sender.url === "string"
+    && sender.url.startsWith(extensionOrigin)
+  );
+  if (typeof sender.url === "string" && extensionOrigin && !hasVerifiedExtensionUrl) {
+    return false;
+  }
+  if (sender.tab && !hasVerifiedExtensionUrl) {
     return false;
   }
   return true;
@@ -3367,6 +3379,43 @@ function isCompletedTorrentDownload(record, downloadItem, observedFields = {}) {
     && isDefiniteTorrentDownload(record, downloadItem, observedFields);
 }
 
+function settleDownloadMetadataWait(downloadId) {
+  const pending = pendingDownloadMetadataWaits.get(downloadId);
+  if (!pending) {
+    return;
+  }
+  pendingDownloadMetadataWaits.delete(downloadId);
+  clearTimeout(pending.timeout);
+  pending.resolve();
+}
+
+function waitForDownloadRuleMetadata(downloadId, isResolved) {
+  if (typeof isResolved === "function" && isResolved()) {
+    return {
+      promise: Promise.resolve(),
+      cancel: () => {}
+    };
+  }
+  settleDownloadMetadataWait(downloadId);
+  let resolveWait;
+  const promise = new Promise(resolve => {
+    resolveWait = resolve;
+  });
+  const timeout = setTimeout(
+    () => settleDownloadMetadataWait(downloadId),
+    CAPTURE_FILENAME_SETTLE_TIMEOUT_MS
+  );
+  pendingDownloadMetadataWaits.set(downloadId, {
+    resolve: resolveWait,
+    timeout,
+    isResolved
+  });
+  return {
+    promise,
+    cancel: () => settleDownloadMetadataWait(downloadId)
+  };
+}
+
 function settleDownloadFilenameWait(downloadId, filename) {
   const pending = pendingDownloadFilenameWaits.get(downloadId);
   if (!pending) {
@@ -3835,6 +3884,28 @@ async function handleAutomaticCapture(
     if (!currentDownload) {
       await abandonBeforeHandoff();
       return;
+    }
+    const pendingRuleCheck = () => {
+      if (automaticCaptureInvalidated(session)) {
+        return true;
+      }
+      const decision = evaluateAutomaticCaptureCandidate(
+        buildCaptureRuleCandidate(record, currentDownload, session.observedDownloadFields, {
+          settled: false
+        })
+      );
+      return decision.definitive === true;
+    };
+    if (!pendingRuleCheck()) {
+      const metadataWait = waitForDownloadRuleMetadata(record.id, pendingRuleCheck);
+      await metadataWait.promise;
+      currentDownload = await findOwnedAutomaticDownload(record, session, {
+        allowCompletedTorrent: true
+      });
+      if (!currentDownload) {
+        await abandonBeforeHandoff();
+        return;
+      }
     }
     if (typeof currentDownload.finalUrl === "string" && currentDownload.finalUrl) {
       record.finalUrl = currentDownload.finalUrl;
@@ -5179,7 +5250,7 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     const streamUrl = normalizeMediaManifestURL(request.url) || normalizePageMediaURL(request.url);
     const canonicalPage = normalizePageMediaURL(request.pageUrl);
     const bucket = tabId !== null ? recentObservedMediaByTab.get(tabId) : null;
-    const matched = streamUrl && bucket && (!canonicalPage || bucket.pageUrl === canonicalPage)
+    const matched = streamUrl && canonicalPage && bucket && bucket.pageUrl === canonicalPage
       ? bucket.map?.get(streamUrl) || null
       : null;
     if (!matched) {
@@ -5491,6 +5562,14 @@ chrome.downloads?.onChanged?.addListener(change => {
     || isTorrentURL(change.finalUrl?.current);
   if (resumed || terminalMetadataDefinitelyTorrent) {
     settleDownloadFilenameWait(change.id);
+  }
+  if (resumed || terminal || terminalMetadataDefinitelyTorrent) {
+    settleDownloadMetadataWait(change.id);
+  } else {
+    const metadataWait = pendingDownloadMetadataWaits.get(change.id);
+    if (metadataWait && typeof metadataWait.isResolved === "function" && metadataWait.isResolved()) {
+      settleDownloadMetadataWait(change.id);
+    }
   }
 
   if (activeSession) {

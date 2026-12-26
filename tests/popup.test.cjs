@@ -809,3 +809,140 @@ test("popup renders live transfers card, controls, exclusion summary, and detect
   // Closing the popup must stop recursive status polling cleanly.
   windowListeners.pagehide?.();
 });
+
+test("popup uses savedToken during unsaved edits, deduplicates in-flight controls, and clears badge on control failure", async () => {
+  const elements = new Map();
+  const windowListeners = {};
+  const controlTokens = [];
+  const messages = [];
+  let domReady = null;
+  let releaseToggle = null;
+  let failNextControl = false;
+
+  const makeEl = (tag = "div") => ({
+    tagName: tag,
+    children: [],
+    listeners: {},
+    attributes: {},
+    dataset: {},
+    style: {},
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: "",
+    textContent: "",
+    title: "",
+    className: "",
+    classList: { add() {}, remove() {}, toggle() {} },
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+    setAttribute(name, val) { this.attributes[name] = val; },
+    querySelector() { return null; },
+    appendChild(child) { this.children.push(child); return child; },
+    replaceChildren(...nodes) { this.children = nodes; }
+  });
+
+  const ids = [
+    "global-toggle", "site-toggle", "site-setting-row", "current-hostname",
+    "capture-downloads-row", "capture-rules-btn", "capture-rules-label",
+    "capture-rules-summary", "settings-toggle", "settings-panel",
+    "language-label", "theme-label", "language-select", "theme-select",
+    "connection-status", "extension-token", "save-token-btn",
+    "pairing-section", "pairing-content", "pairing-toggle-btn",
+    "pairing-desc", "fetch-media-btn", "media-status", "fetch-media-label",
+    "capture-downloads-label", "disable-on-site-label", "pairing-label",
+    "detected-streams-section", "detected-streams-heading", "detected-streams-list",
+    "transfers-card", "transfers-heading", "transfers-speed", "speed-limit-pill",
+    "transfers-list", "pause-all-btn", "resume-all-btn", "open-app-btn"
+  ];
+  ids.forEach(id => elements.set(id, makeEl()));
+  const statusText = makeEl("span");
+  elements.get("connection-status").querySelector = () => statusText;
+
+  const context = vm.createContext({
+    console,
+    URL,
+    navigator: { language: "en-US" },
+    document: {
+      activeElement: null,
+      documentElement: { dataset: {}, style: {} },
+      addEventListener(type, fn) { if (type === "DOMContentLoaded") domReady = fn; },
+      getElementById(id) { return elements.get(id); },
+      createElement(tag) { return makeEl(tag); }
+    },
+    window: {
+      addEventListener(type, fn) { windowListeners[type] = fn; },
+      matchMedia() { return { matches: false, addEventListener() {}, addListener() {} }; }
+    },
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    FirelinkPopupI18n: popupI18n,
+    FirelinkCaptureRules: captureRulesApi,
+    FirelinkProtocol: {
+      signedFetch: async () => ({ ok: true }),
+      fetchDesktopStatus: async () => ({
+        activeCount: 2,
+        queuedCount: 0,
+        completedCount: 0,
+        totalDownloadSpeedBps: 1024,
+        totalUploadSpeedBps: 0,
+        speedLimit: "",
+        activeTransfers: []
+      }),
+      sendDesktopControl: async (token, action) => {
+        controlTokens.push([token, action]);
+        if (failNextControl) {
+          throw Object.assign(new Error("offline"), { serverReached: false });
+        }
+        if (action === "toggle-speed-limit") {
+          await new Promise(resolve => { releaseToggle = resolve; });
+        }
+        return { ok: true };
+      }
+    },
+    chrome: {
+      runtime: {
+        lastError: null,
+        sendMessage(msg, cb) {
+          messages.push(msg);
+          cb?.({ ok: true, streams: [] });
+        }
+      },
+      tabs: {
+        query(_q, cb) { cb([{ id: 9, url: "https://example.com" }]); }
+      },
+      storage: {
+        local: {
+          get(_keys, cb) {
+            cb({ globalCapture: true, extensionToken: "saved-token" });
+          },
+          set(_val, cb) { cb?.(); }
+        }
+      }
+    }
+  });
+
+  vm.runInContext(popupSource, context);
+  domReady();
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  // Unsaved edits in the token field must not hijack desktop controls.
+  elements.get("extension-token").value = "half-typed-unsaved";
+  elements.get("speed-limit-pill").listeners.click();
+  elements.get("speed-limit-pill").listeners.click();
+  assert.deepEqual(controlTokens, [["saved-token", "toggle-speed-limit"]]);
+  assert.equal(elements.get("speed-limit-pill").disabled, true);
+  releaseToggle();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(elements.get("speed-limit-pill").disabled, false);
+
+  // Control failure must mark connection offline and clear the toolbar badge.
+  failNextControl = true;
+  elements.get("pause-all-btn").listeners.click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(elements.get("transfers-card").hidden, true);
+  assert.ok(messages.some(m => m.action === "syncActionBadge" && m.activeCount === 0));
+
+  windowListeners.pagehide?.();
+});

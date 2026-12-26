@@ -143,6 +143,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let minSizeInputTimer = null;
   let excludeMinSizeInputTimer = null;
   let storageLoading = true;
+  let importingRules = false;
   const storageChangedDuringLoad = new Set();
 
   const normalizeSiteToggles = (value) => {
@@ -531,11 +532,19 @@ document.addEventListener("DOMContentLoaded", () => {
 
   modeAllInput.addEventListener("change", () => {
     if (!modeAllInput.checked) return;
+    clearTimeout(minSizeInputTimer);
+    minSizeInputTimer = null;
+    clearTimeout(excludeMinSizeInputTimer);
+    excludeMinSizeInputTimer = null;
     void persistCaptureRules({ ...state.captureRules, mode: "all" });
   });
 
   modeRulesInput.addEventListener("change", () => {
     if (!modeRulesInput.checked) return;
+    clearTimeout(minSizeInputTimer);
+    minSizeInputTimer = null;
+    clearTimeout(excludeMinSizeInputTimer);
+    excludeMinSizeInputTimer = null;
     void persistCaptureRules({ ...state.captureRules, mode: "rules" });
   });
 
@@ -746,6 +755,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   if (exportRulesBtn && typeof exportRulesPayload === "function") {
     exportRulesBtn.addEventListener("click", () => {
+      if (storageLoading) return;
       const payload = exportRulesPayload(state.captureRules, state.siteToggles);
       const serialized = `${JSON.stringify(payload, null, 2)}\n`;
       if (typeof Blob === "function" && typeof URL?.createObjectURL === "function") {
@@ -766,16 +776,23 @@ document.addEventListener("DOMContentLoaded", () => {
 
   if (importRulesBtn && importRulesFile && typeof parseImportedRulesPayload === "function") {
     importRulesBtn.addEventListener("click", () => {
+      if (storageLoading || importingRules) return;
       importRulesFile.value = "";
       importRulesFile.click?.();
     });
     importRulesFile.addEventListener("change", () => {
+      if (importingRules) return;
       const file = importRulesFile.files?.[0];
       if (!file || typeof file.text !== "function") return;
       if (typeof file.size === "number" && file.size > 1_048_576) {
         setFieldFeedback(importExportFeedback, copy().importInvalid);
         return;
       }
+      importingRules = true;
+      clearTimeout(minSizeInputTimer);
+      minSizeInputTimer = null;
+      clearTimeout(excludeMinSizeInputTimer);
+      excludeMinSizeInputTimer = null;
       void file.text().then(async (rawText) => {
         const parsed = parseImportedRulesPayload(rawText);
         if (!parsed.ok) {
@@ -792,6 +809,7 @@ document.addEventListener("DOMContentLoaded", () => {
           for (const host of parsed.disabledSites) {
             nextSiteToggles[host] = true;
           }
+          let siteWriteOk = false;
           await new Promise((resolve) => {
             siteTogglesMutationQueue = siteTogglesMutationQueue
               .catch(() => {})
@@ -801,6 +819,7 @@ document.addEventListener("DOMContentLoaded", () => {
                   "set",
                   [{ siteToggles: nextSiteToggles }]
                 );
+                siteWriteOk = siteResult.ok;
                 if (siteResult.ok) {
                   persistedSiteToggles = { ...nextSiteToggles };
                   state.siteToggles = { ...nextSiteToggles };
@@ -809,10 +828,16 @@ document.addEventListener("DOMContentLoaded", () => {
               })
               .finally(resolve);
           });
+          if (!siteWriteOk) {
+            setFieldFeedback(importExportFeedback, catalog().saveFailed);
+            return;
+          }
         }
         setFieldFeedback(importExportFeedback, copy().importSuccess);
       }).catch(() => {
         setFieldFeedback(importExportFeedback, copy().importInvalid);
+      }).finally(() => {
+        importingRules = false;
       });
     });
   }

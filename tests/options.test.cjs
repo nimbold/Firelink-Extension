@@ -9,7 +9,7 @@ const captureRulesApi = require("../capture-rules.js");
 const optionsHtml = fs.readFileSync(path.join(__dirname, "..", "options", "options.html"), "utf8");
 const optionsSource = fs.readFileSync(path.join(__dirname, "..", "options", "options.js"), "utf8");
 
-function createOptionsFixture({ initialStorage = {}, rejectStorageSet = false } = {}) {
+function createOptionsFixture({ initialStorage = {}, rejectStorageSet = false, rejectStorageSetKey = null } = {}) {
   const elements = new Map();
   const storageWrites = [];
   const timers = [];
@@ -119,7 +119,7 @@ function createOptionsFixture({ initialStorage = {}, rejectStorageSet = false } 
             callback(out);
           },
           set(values, callback) {
-            if (rejectStorageSet) {
+            if (rejectStorageSet || (rejectStorageSetKey && Object.prototype.hasOwnProperty.call(values, rejectStorageSetKey))) {
               return Promise.reject(new Error("storage failed"));
             }
             storageWrites.push(values);
@@ -321,4 +321,62 @@ test("options page manages exclusions in Capture All mode and imports JSON backu
   assert.deepEqual(JSON.parse(JSON.stringify(fixture.storageState.captureRules.extensions)), ["iso", "nzb"]);
   assert.deepEqual(JSON.parse(JSON.stringify(fixture.storageState.siteToggles)), { "docs.example": true });
   assert.equal(fixture.elements.get("exclusions-section").hidden, true);
+});
+
+test("options page cancels pending size debounce on JSON import and surfaces siteToggles write errors", async () => {
+  const fixture = createOptionsFixture({
+    initialStorage: {
+      captureRules: {
+        mode: "all",
+        excludeMinSizeEnabled: true,
+        excludeMinSizeValue: 2,
+        excludeMinSizeUnit: "MB"
+      }
+    }
+  });
+  await fixture.ready;
+
+  // Start a debounced exclude-size edit, then immediately import JSON.
+  fixture.elements.get("exclude-min-size-value").value = "99";
+  fixture.elements.get("exclude-min-size-value").listeners.input();
+  assert.equal(fixture.timers.some((timer) => timer.active && timer.delay === 350), true);
+
+  const fileInput = fixture.elements.get("import-rules-file");
+  fileInput.files = [{
+    size: 160,
+    text: async () => JSON.stringify({
+      version: 1,
+      captureRules: {
+        mode: "all",
+        excludeMinSizeEnabled: true,
+        excludeMinSizeValue: 7,
+        excludeMinSizeUnit: "MB"
+      },
+      disabledSites: ["bank.example"]
+    })
+  }];
+  fileInput.listeners.change();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  // Pending debounce timers must be cancelled by JSON import.
+  assert.equal(fixture.timers.some((timer) => timer.active && timer.delay === 350), false);
+  assert.equal(fixture.storageState.captureRules.excludeMinSizeValue, 7);
+
+  // A storage failure writing disabledSites must show saveFailed, not importSuccess.
+  const failFixture = createOptionsFixture({
+    rejectStorageSetKey: "siteToggles"
+  });
+  await failFixture.ready;
+  const failInput = failFixture.elements.get("import-rules-file");
+  failInput.files = [{
+    size: 160,
+    text: async () => JSON.stringify({
+      version: 1,
+      captureRules: { mode: "all", excludedExtensions: ["pdf"] },
+      disabledSites: ["fail.example"]
+    })
+  }];
+  failInput.listeners.change();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.match(failFixture.elements.get("import-export-feedback").textContent, /save|failed/i);
 });
