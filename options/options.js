@@ -177,14 +177,20 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   };
 
-  const setFieldFeedback = (element, message) => {
+  const setFieldFeedback = (element, message, tone = "error") => {
     if (!element) return;
     if (!message) {
       element.textContent = "";
+      delete element.dataset.tone;
       element.hidden = true;
       return;
     }
     element.textContent = message;
+    if (tone === "success") {
+      element.dataset.tone = "success";
+    } else {
+      delete element.dataset.tone;
+    }
     element.hidden = false;
   };
 
@@ -296,6 +302,7 @@ document.addEventListener("DOMContentLoaded", () => {
       chip.className = "chip";
 
       const label = document.createElement("span");
+      label.dir = "ltr";
       label.textContent = formatLabel(item);
 
       const removeBtn = document.createElement("button");
@@ -770,7 +777,7 @@ document.addEventListener("DOMContentLoaded", () => {
         link.remove?.();
         setTimeout(() => URL.revokeObjectURL?.(objectUrl), 1000);
       }
-      setFieldFeedback(importExportFeedback, copy().exportSuccess);
+      setFieldFeedback(importExportFeedback, copy().exportSuccess, "success");
     });
   }
 
@@ -799,41 +806,59 @@ document.addEventListener("DOMContentLoaded", () => {
           setFieldFeedback(importExportFeedback, copy().importInvalid);
           return;
         }
-        const rulesResult = await persistCaptureRules(parsed.captureRules);
-        if (!rulesResult.ok) {
-          setFieldFeedback(importExportFeedback, catalog().saveFailed);
-          return;
-        }
+        const normalizedRules = normalizeCaptureRules(parsed.captureRules);
         if (Array.isArray(parsed.disabledSites)) {
           const nextSiteToggles = {};
           for (const host of parsed.disabledSites) {
             nextSiteToggles[host] = true;
           }
-          let siteWriteOk = false;
-          await new Promise((resolve) => {
-            siteTogglesMutationQueue = siteTogglesMutationQueue
-              .catch(() => {})
-              .then(async () => {
-                const siteResult = await callBrowserApi(
-                  chrome.storage.local,
-                  "set",
-                  [{ siteToggles: nextSiteToggles }]
-                );
-                siteWriteOk = siteResult.ok;
-                if (siteResult.ok) {
-                  persistedSiteToggles = { ...nextSiteToggles };
-                  state.siteToggles = { ...nextSiteToggles };
-                  renderDisabledSites();
-                }
-              })
-              .finally(resolve);
+          const mutationId = ++captureRulesMutationId;
+          activeCaptureRulesWrites += 1;
+          let combinedOk = false;
+          const combinedOp = Promise.all([
+            captureRulesMutationQueue.catch(() => {}),
+            siteTogglesMutationQueue.catch(() => {})
+          ]).then(async () => {
+            const writeResult = await callBrowserApi(
+              chrome.storage.local,
+              "set",
+              [{ captureRules: normalizedRules, siteToggles: nextSiteToggles }]
+            );
+            activeCaptureRulesWrites = Math.max(0, activeCaptureRulesWrites - 1);
+            combinedOk = writeResult.ok;
+            if (writeResult.ok) {
+              persistedCaptureRules = cloneCaptureRules(normalizedRules);
+              state.captureRules = cloneCaptureRules(normalizedRules);
+              persistedSiteToggles = { ...nextSiteToggles };
+              state.siteToggles = { ...nextSiteToggles };
+              renderRulesState();
+              renderDisabledSites();
+              if (captureRulesMutationId === mutationId) {
+                setSaveStatus("saved");
+              }
+            } else if (captureRulesMutationId === mutationId) {
+              state.captureRules = cloneCaptureRules(persistedCaptureRules);
+              state.siteToggles = { ...persistedSiteToggles };
+              renderRulesState();
+              renderDisabledSites();
+              setSaveStatus("error");
+            }
           });
-          if (!siteWriteOk) {
+          captureRulesMutationQueue = combinedOp.catch(() => {});
+          siteTogglesMutationQueue = combinedOp.catch(() => {});
+          await combinedOp;
+          if (!combinedOk) {
+            setFieldFeedback(importExportFeedback, catalog().saveFailed);
+            return;
+          }
+        } else {
+          const rulesResult = await persistCaptureRules(normalizedRules);
+          if (!rulesResult.ok) {
             setFieldFeedback(importExportFeedback, catalog().saveFailed);
             return;
           }
         }
-        setFieldFeedback(importExportFeedback, copy().importSuccess);
+        setFieldFeedback(importExportFeedback, copy().importSuccess, "success");
       }).catch(() => {
         setFieldFeedback(importExportFeedback, copy().importInvalid);
       }).finally(() => {

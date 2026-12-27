@@ -362,8 +362,12 @@ test("options page cancels pending size debounce on JSON import and surfaces sit
   assert.equal(fixture.timers.some((timer) => timer.active && timer.delay === 350), false);
   assert.equal(fixture.storageState.captureRules.excludeMinSizeValue, 7);
 
-  // A storage failure writing disabledSites must show saveFailed, not importSuccess.
+  // A storage failure writing disabledSites must show saveFailed, not importSuccess,
+  // and must not partially overwrite persisted captureRules.
   const failFixture = createOptionsFixture({
+    initialStorage: {
+      captureRules: { mode: "all", excludedExtensions: ["txt"] }
+    },
     rejectStorageSetKey: "siteToggles"
   });
   await failFixture.ready;
@@ -379,4 +383,16 @@ test("options page cancels pending size debounce on JSON import and surfaces sit
   failInput.listeners.change();
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.match(failFixture.elements.get("import-export-feedback").textContent, /save|failed/i);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(failFixture.storageState.captureRules.excludedExtensions)),
+    ["txt"]
+  );
+  assert.equal(
+    fixture.elements.get("import-export-feedback").dataset.tone,
+    "success"
+  );
+  assert.equal(
+    failFixture.elements.get("excluded-extensions-list").children[0].children[0].dir,
+    "ltr"
+  );
 });

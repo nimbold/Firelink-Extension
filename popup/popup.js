@@ -128,7 +128,9 @@ document.addEventListener('DOMContentLoaded', () => {
     savedToken: '',
     desktopStatus: null,
     observedStreams: [],
-    sentStreamUrls: new Set()
+    sentStreamUrls: new Set(),
+    sendingStreamUrls: new Set(),
+    ambiguousStreamUrls: new Set()
   };
   let saveResetTimer = null;
   let statusPollTimer = null;
@@ -303,6 +305,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
       const label = document.createElement('span');
       label.className = 'stream-label';
+      label.dir = 'ltr';
       label.textContent = formatStreamLabel(stream.url);
       label.title = stream.url;
 
@@ -310,25 +313,43 @@ document.addEventListener('DOMContentLoaded', () => {
       sendBtn.type = 'button';
       sendBtn.className = 'stream-send-btn';
       const alreadySent = state.sentStreamUrls.has(stream.url);
-      sendBtn.disabled = alreadySent;
+      const isSending = state.sendingStreamUrls.has(stream.url);
+      const isAmbiguous = state.ambiguousStreamUrls.has(stream.url);
+      sendBtn.disabled = alreadySent || isSending || isAmbiguous;
       sendBtn.textContent = alreadySent
         ? (current.streamSent || 'Sent')
+        : isSending
+        ? (current.sending || 'Sending…')
+        : isAmbiguous
+        ? (current.mediaAmbiguous || 'Check Firelink')
         : (current.sendStream || 'Send');
       sendBtn.addEventListener('click', () => {
-        if (state.sentStreamUrls.has(stream.url)) return;
-        sendBtn.disabled = true;
+        if (state.sentStreamUrls.has(stream.url)
+          || state.sendingStreamUrls.has(stream.url)
+          || state.ambiguousStreamUrls.has(stream.url)) {
+          return;
+        }
+        const clickedTab = state.activeTab;
+        state.sendingStreamUrls.add(stream.url);
+        renderObservedStreams();
         void callBrowserApi(chrome.runtime, 'sendMessage', [{
           action: 'sendObservedMediaStream',
-          tabId: state.activeTab?.id,
-          pageUrl: state.activeTab?.url,
+          tabId: clickedTab?.id,
+          windowId: clickedTab?.windowId,
+          pageUrl: clickedTab?.url,
           url: stream.url
         }]).then((result) => {
+          state.sendingStreamUrls.delete(stream.url);
+          if (state.activeTab?.url !== clickedTab?.url) {
+            renderObservedStreams();
+            return;
+          }
           if (result.ok && result.value?.ok) {
             state.sentStreamUrls.add(stream.url);
-            renderObservedStreams();
-          } else {
-            sendBtn.disabled = false;
+          } else if (!result.ok || result.value?.ambiguous === true) {
+            state.ambiguousStreamUrls.add(stream.url);
           }
+          renderObservedStreams();
         });
       });
 
@@ -384,23 +405,27 @@ document.addEventListener('DOMContentLoaded', () => {
       transfersHeading.textContent = `${base}${suffix}`;
     }
     if (transfersSpeed) {
+      transfersSpeed.dir = 'ltr';
       transfersSpeed.textContent = formatTransferSpeed(totalDownBps);
     }
     if (speedLimitPill) {
       speedLimitPill.dataset.limited = String(Boolean(speedLimitRaw));
+      speedLimitPill.disabled = controlInFlight.has('toggle-speed-limit');
       speedLimitPill.textContent = speedLimitRaw
         ? (current.speedLimitOn || 'Limit: {limit}').replace('{limit}', speedLimitRaw)
         : (current.speedLimitOff || 'Unlimited');
     }
     if (pauseAllBtn) {
       pauseAllBtn.textContent = current.pauseAll || 'Pause all';
-      pauseAllBtn.disabled = activeCount === 0;
+      pauseAllBtn.disabled = activeCount === 0 || controlInFlight.has('pause-all');
     }
     if (resumeAllBtn) {
       resumeAllBtn.textContent = current.resumeAll || 'Resume all';
+      resumeAllBtn.disabled = controlInFlight.has('resume-all');
     }
     if (openAppBtn) {
       openAppBtn.textContent = current.openApp || 'Open app';
+      openAppBtn.disabled = controlInFlight.has('open-app');
     }
 
     if (items.length === 0) {
@@ -420,11 +445,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
       const name = document.createElement('span');
       name.className = 'transfer-name';
+      name.dir = 'auto';
       name.textContent = item.fileName || item.id || '';
       name.title = name.textContent;
 
       const stat = document.createElement('span');
       stat.className = 'transfer-stat';
+      stat.dir = 'ltr';
       const fraction = Number(item.fraction);
       const pct = Number.isFinite(fraction)
         ? Math.max(0, Math.min(100, Math.round(fraction * 100)))
@@ -452,6 +479,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let statusPollActive = false;
   let badgeSyncedActive = false;
   let controlRefreshTimer = null;
+  let connectionGeneration = 0;
   const clearStreamRefreshTimers = () => {
     for (const timer of streamRefreshTimers) {
       clearTimeout(timer);
@@ -459,6 +487,7 @@ document.addEventListener('DOMContentLoaded', () => {
     streamRefreshTimers.clear();
   };
   const syncActionBadgeCount = (activeCount, { force = false } = {}) => {
+    if (!transfersCard) return;
     const normalized = Number.isFinite(activeCount) && activeCount > 0 ? Math.trunc(activeCount) : 0;
     if (!force && normalized === 0 && !badgeSyncedActive) {
       return;
@@ -479,6 +508,10 @@ document.addEventListener('DOMContentLoaded', () => {
       clearTimeout(controlRefreshTimer);
       controlRefreshTimer = null;
     }
+  };
+
+  const cleanupPopupTimers = () => {
+    stopDesktopStatusPolling();
     clearStreamRefreshTimers();
   };
 
@@ -496,12 +529,15 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 
   const applyDesktopStatusFailure = (error) => {
+    connectionGeneration += 1;
     state.desktopStatus = null;
     stopDesktopStatusPolling();
-    syncActionBadgeCount(0);
+    syncActionBadgeCount(0, { force: true });
     if (error?.serverReached && error.status === 403) {
       state.connection = 'invalid';
       setPairingExpanded(true);
+    } else if (error?.serverReached && error.status === 426) {
+      state.connection = 'updateRequired';
     } else if (error?.serverReached && error.status === 503) {
       state.connection = 'starting';
     } else {
@@ -516,16 +552,17 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!transfersCard || typeof FirelinkProtocol?.fetchDesktopStatus !== 'function') {
       return;
     }
-    const token = state.savedToken || tokenInput.value.trim();
+    const token = state.savedToken;
     if (!token || state.connection !== 'connected') {
       state.desktopStatus = null;
       renderDesktopStatus();
       return;
     }
     const reqId = ++statusRequestId;
+    const gen = connectionGeneration;
     try {
       const status = await FirelinkProtocol.fetchDesktopStatus(token);
-      if (reqId !== statusRequestId || state.connection !== 'connected') return;
+      if (reqId !== statusRequestId || gen !== connectionGeneration || state.connection !== 'connected') return;
       state.desktopStatus = status;
       renderDesktopStatus();
       if (status) {
@@ -536,7 +573,7 @@ document.addEventListener('DOMContentLoaded', () => {
         stopDesktopStatusPolling();
       }
     } catch (error) {
-      if (reqId !== statusRequestId) return;
+      if (reqId !== statusRequestId || gen !== connectionGeneration) return;
       applyDesktopStatusFailure(error);
     }
   };
@@ -559,23 +596,26 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 
   const runDesktopControl = async (action) => {
-    const token = state.savedToken || tokenInput.value.trim();
+    const token = state.savedToken;
     if (!token || typeof FirelinkProtocol?.sendDesktopControl !== 'function') return;
     if (controlInFlight.has(action)) return;
+    const gen = connectionGeneration;
     controlInFlight.add(action);
     const btn = controlButtonForAction(action);
     if (btn) btn.disabled = true;
     try {
       await FirelinkProtocol.sendDesktopControl(token, action);
-      if (statusPollActive) {
+      if (gen === connectionGeneration && statusPollActive) {
         if (controlRefreshTimer !== null) clearTimeout(controlRefreshTimer);
         controlRefreshTimer = setTimeout(() => {
           controlRefreshTimer = null;
-          if (statusPollActive) void refreshDesktopStatus();
+          if (gen === connectionGeneration && statusPollActive) void refreshDesktopStatus();
         }, 350);
       }
     } catch (error) {
-      applyDesktopStatusFailure(error);
+      if (gen === connectionGeneration) {
+        applyDesktopStatusFailure(error);
+      }
     } finally {
       controlInFlight.delete(action);
       if (btn) {
@@ -738,9 +778,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const checkConnection = async () => {
     const requestId = ++connectionRequestId;
-    const token = tokenInput.value.trim();
+    const gen = ++connectionGeneration;
+    const token = state.savedToken;
     const isCurrentRequest = () => requestId === connectionRequestId
-      && token === tokenInput.value.trim();
+      && gen === connectionGeneration
+      && token === state.savedToken;
     state.connection = 'checking';
     renderConnection();
     renderPairing();
@@ -748,7 +790,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!token) {
       stopDesktopStatusPolling();
       state.desktopStatus = null;
-      syncActionBadgeCount(0);
+      syncActionBadgeCount(0, { force: true });
       state.connection = 'setup';
       setPairingExpanded(true);
       renderConnection();
@@ -760,7 +802,6 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       await FirelinkProtocol.signedFetch("/ping", token);
       if (!isCurrentRequest()) return;
-      state.savedToken = token;
       state.connection = 'connected';
       setPairingExpanded(false);
       startDesktopStatusPolling();
@@ -768,7 +809,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!isCurrentRequest()) return;
       stopDesktopStatusPolling();
       state.desktopStatus = null;
-      syncActionBadgeCount(0);
+      syncActionBadgeCount(0, { force: true });
       renderDesktopStatus();
       if (error?.serverReached && error.status === 403) {
         state.connection = 'invalid';
@@ -797,7 +838,6 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 
   tokenInput.addEventListener('input', () => {
-    connectionRequestId += 1;
     tokenSaveRequestId += 1;
   });
 
@@ -813,6 +853,8 @@ document.addEventListener('DOMContentLoaded', () => {
       const tab = tabs.length > 0 && tabs[0]?.url ? tabs[0] : null;
       if (state.activeTab?.url !== tab?.url) {
         state.sentStreamUrls.clear();
+        state.sendingStreamUrls.clear();
+        state.ambiguousStreamUrls.clear();
         clearStreamRefreshTimers();
       }
       setMediaStatusForTab(tab);
@@ -995,8 +1037,8 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
   if (typeof window.addEventListener === 'function') {
-    window.addEventListener('pagehide', stopDesktopStatusPolling);
-    window.addEventListener('unload', stopDesktopStatusPolling);
+    window.addEventListener('pagehide', cleanupPopupTimers);
+    window.addEventListener('unload', cleanupPopupTimers);
   }
 
   siteToggle.addEventListener('change', (event) => {

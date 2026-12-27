@@ -831,3 +831,92 @@ test("fetchDesktopStatus and sendDesktopControl require protocol v8 and return n
     global.fetch = originalFetch;
   }
 });
+
+test("protocol v8 /status and /control sign nonce+session+route and never swallow forged proof 426", async () => {
+  const originalFetch = global.fetch;
+  const { fetchDesktopStatus, sendDesktopControl, generateHMAC } = loadProtocol();
+  const captured = [];
+
+  global.fetch = async (url, options = {}) => {
+    if (url.endsWith("/ping")) {
+      if (url === "http://127.0.0.1:6412/ping") {
+        return firelinkResponseForRequest(url, options, { protocolVersion: 8 });
+      }
+      throw new TypeError("Connection refused");
+    }
+    captured.push({ url, method: options.method, headers: options.headers, body: options.body || "" });
+    const response = await firelinkResponseForRequest(url, options, { protocolVersion: 8 });
+    if (url.endsWith("/status")) {
+      const headers = new Headers(response.headers);
+      headers.set("Content-Type", "application/json");
+      return new Response(JSON.stringify({ activeCount: 0, queuedCount: 0, activeTransfers: [] }), { status: 200, headers });
+    }
+    return response;
+  };
+
+  try {
+    await fetchDesktopStatus("secret");
+    await sendDesktopControl("secret", "resume-all");
+    assert.equal(captured.length, 2);
+
+    const statusReq = captured[0];
+    assert.equal(statusReq.headers["X-Firelink-Nonce-Signed"], "1");
+    assert.equal(statusReq.headers["X-Firelink-Route-Signed"], "1");
+    assert.equal(statusReq.headers["X-Firelink-Session-Binding"], "1");
+    assert.equal(
+      statusReq.headers["X-Firelink-Signature"],
+      await generateHMAC(
+        "secret",
+        statusReq.headers["X-Firelink-Timestamp"],
+        "",
+        statusReq.headers["X-Firelink-Server-Session"],
+        statusReq.headers["X-Firelink-Client-Nonce"],
+        "GET /status"
+      )
+    );
+
+    const controlReq = captured[1];
+    assert.equal(controlReq.headers["X-Firelink-Nonce-Signed"], "1");
+    assert.equal(controlReq.headers["X-Firelink-Route-Signed"], "1");
+    assert.equal(controlReq.headers["X-Firelink-Session-Binding"], "1");
+    assert.equal(
+      controlReq.headers["X-Firelink-Signature"],
+      await generateHMAC(
+        "secret",
+        controlReq.headers["X-Firelink-Timestamp"],
+        controlReq.body,
+        controlReq.headers["X-Firelink-Server-Session"],
+        controlReq.headers["X-Firelink-Client-Nonce"],
+        "POST /control"
+      )
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  // Forged server proof on /status must throw 426 rather than returning null.
+  const spoofProtocol = loadProtocol();
+  global.fetch = async (url, options = {}) => {
+    if (url.endsWith("/ping")) {
+      if (url === "http://127.0.0.1:6412/ping") {
+        return firelinkResponseForRequest(url, options, { protocolVersion: 8 });
+      }
+      throw new TypeError("Connection refused");
+    }
+    const headers = new Headers({
+      "X-Firelink-Server": "1",
+      "X-Firelink-Protocol-Version": "8",
+      "X-Firelink-Server-Port": "6412",
+      "X-Firelink-Server-Proof": "0".repeat(64)
+    });
+    return new Response(JSON.stringify({ activeCount: 0 }), { status: 200, headers });
+  };
+  try {
+    await assert.rejects(
+      () => spoofProtocol.fetchDesktopStatus("secret"),
+      error => error.status === 426 && error.code !== "protocol-version"
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

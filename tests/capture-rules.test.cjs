@@ -355,4 +355,7 @@ test("applies exclusion rules in Capture All mode and supports JSON export/impor
   assert.deepEqual(imported.disabledSites, ["bank.example"]);
   assert.equal(rulesApi.parseImportedRulesPayload("{invalid").ok, false);
   assert.equal(rulesApi.parseImportedRulesPayload("{}").ok, false);
+  assert.equal(rulesApi.parseImportedRulesPayload(JSON.stringify({ version: 2, captureRules: rules })).ok, false);
+  assert.equal(rulesApi.parseImportedRulesPayload(JSON.stringify({ mode: "production" })).ok, false);
+  assert.equal(rulesApi.parseImportedRulesPayload(JSON.stringify({ captureRules: {} })).ok, false);
 });

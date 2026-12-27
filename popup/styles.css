@@ -614,19 +614,23 @@ input:checked + .slider:before {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
 }
 
 .section-mini-title {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-primary);
+  min-width: 0;
 }
 
 .transfers-meta {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 }
 
 .transfers-speed {

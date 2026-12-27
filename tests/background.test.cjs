@@ -7401,3 +7401,228 @@ test("closeLaunchTab does not reactivate opener tab while another tab has an act
   assert.equal(updatedTabs.length, 0);
   assert.deepEqual(removedTabs, [900]);
 });
+
+test("isExtensionPageSender fails closed and media ranking separates master vs variant/audio/teaser", () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  fixture.context.chrome.runtime.id = "firelink-ext-id";
+  fixture.context.chrome.runtime.getURL = (suffix = "") => `chrome-extension://firelink-ext-id/${suffix}`;
+
+  const senderChecks = vm.runInContext(
+    `({
+      missingSender: isExtensionPageSender(undefined),
+      emptySender: isExtensionPageSender({}),
+      missingUrl: isExtensionPageSender({ id: "firelink-ext-id" }),
+      wrongOrigin: isExtensionPageSender({
+        id: "firelink-ext-id",
+        url: "chrome-extension://firelink-ext-id/popup/popup.html",
+        origin: "https://evil.example"
+      }),
+      validPopup: isExtensionPageSender({
+        id: "firelink-ext-id",
+        url: "chrome-extension://firelink-ext-id/popup/popup.html",
+        origin: "chrome-extension://firelink-ext-id"
+      })
+    })`,
+    fixture.context
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(senderChecks)), {
+    missingSender: false,
+    emptySender: false,
+    missingUrl: false,
+    wrongOrigin: false,
+    validPopup: true
+  });
+
+  const ranking = vm.runInContext(
+    `(() => {
+      const master = createMediaDiscoveryCandidate("https://cdn.example/hls/master.m3u8", {
+        observedAt: 1000,
+        fromSnapshot: true
+      });
+      const childIndex = createMediaDiscoveryCandidate("https://cdn.example/hls/720p/index.m3u8", {
+        observedAt: 3000,
+        fromSnapshot: false
+      });
+      const audioIndex = createMediaDiscoveryCandidate("https://cdn.example/hls/audio_en/index.m3u8", {
+        observedAt: 4000,
+        fromSnapshot: false
+      });
+      const teaserSnapshot = createMediaDiscoveryCandidate("https://cdn.example/teaser/master.m3u8", {
+        observedAt: 1000,
+        fromSnapshot: true
+      });
+      const liveMain = createMediaDiscoveryCandidate("https://cdn.example/video/8f3a2c1d.m3u8", {
+        observedAt: 5000,
+        fromSnapshot: false
+      });
+      return {
+        masterBeatsChildIndex: compareMediaDiscoveryCandidates(master, childIndex) < 0,
+        childIndexBeatsAudio: compareMediaDiscoveryCandidates(childIndex, audioIndex) < 0,
+        liveMainBeatsStaleTeaser: compareMediaDiscoveryCandidates(liveMain, teaserSnapshot) < 0
+      };
+    })()`,
+    fixture.context
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(ranking)), {
+    masterBeatsChildIndex: true,
+    childIndexBeatsAudio: true,
+    liveMainBeatsStaleTeaser: true
+  });
+});
+
+test("out-of-order identity ports preserve buffered iframe requests and grandchild executeScript documentIds", async () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  let resolveTopSnapshot;
+  let capturedNonce = null;
+  fixture.context.chrome.tabs.sendMessage = (_tabId, message, _opts, done) => {
+    if (message?.action === "collectMediaSnapshotV1") {
+      capturedNonce = message.nonce;
+      resolveTopSnapshot = () => done({ urls: [], pageURL: "https://parent.example/watch" });
+    } else {
+      done({});
+    }
+  };
+  fixture.context.chrome.scripting.executeScript = (_injection, done) => {
+    done([
+      { frameId: 0, documentId: "doc-top", result: { frameURL: "https://parent.example/watch", urls: [] } },
+      { frameId: 5, documentId: "doc-grandchild", result: { frameURL: "https://player.example/inner", urls: [] } }
+    ]);
+  };
+
+  const session = vm.runInContext(
+    `startMediaDiscoverySession({
+      tabId: 88,
+      windowId: 1,
+      tab: { id: 88, windowId: 1, url: "https://parent.example/watch", active: true },
+      canonicalURL: "https://parent.example/watch",
+      fallbackURL: "https://parent.example/watch",
+      fallbackReferer: "https://parent.example/watch"
+    })`,
+    fixture.context
+  );
+  // Snapshot resolves BEFORE top-frame identity port binds.
+  resolveTopSnapshot();
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Grandchild request arrives before top-frame identity port binds.
+  emitMediaRequest(fixture, {
+    tabId: 88,
+    windowId: 1,
+    frameId: 5,
+    documentId: "doc-grandchild",
+    parentDocumentId: "doc-mid",
+    url: "https://cdn.example/grandchild/master.m3u8",
+    requestHeaders: []
+  });
+
+  // Top-frame identity port arrives later and must seed doc-grandchild + drain its manifest.
+  const port = {
+    name: "firelink-media-document-v1",
+    sender: {
+      tab: { id: 88, windowId: 1 },
+      frameId: 0,
+      url: "https://parent.example/watch",
+      documentId: "doc-top"
+    },
+    onMessage: { addListener(fn) { port.onMessageListener = fn; } },
+    postMessage() {},
+    disconnect() {}
+  };
+  fixture.listeners.runtimeConnect(port);
+  port.onMessageListener({ type: "document-identity", nonce: capturedNonce });
+
+  const hasGrandchild = vm.runInContext(
+    `activeMediaDiscoverySessions.get(88)?.candidates.has("https://cdn.example/grandchild/master.m3u8")`,
+    fixture.context
+  );
+  assert.equal(hasGrandchild, true);
+  vm.runInContext(`finishMediaDiscoverySession(activeMediaDiscoverySessions.get(88))`, fixture.context);
+  await session.promise;
+});
+
+test("already-complete .nzb downloads are handed off non-destructively and ftp .nzb omits nzb flag", async () => {
+  const sentPayloads = [];
+  const fixture = createBackgroundContext(async (_path, _token, req) => {
+    sentPayloads.push(req.payload);
+    return { ok: true };
+  });
+
+  await fixture.listeners.downloadCreated({
+    id: 980,
+    url: "https://indexer.example/releases/distro.nzb",
+    finalUrl: "https://indexer.example/releases/distro.nzb",
+    referrer: "https://indexer.example/",
+    filename: "/tmp/distro.nzb",
+    mime: "application/x-nzb",
+    state: "complete",
+    paused: false
+  });
+
+  assert.equal(sentPayloads.length, 1);
+  assert.equal(sentPayloads[0].nzb, true);
+  assert.equal(
+    fixture.downloadActions.some(([action, id]) => id === 980 && ["pause", "cancel", "erase"].includes(action)),
+    false,
+    "completed .nzb must not be paused, cancelled, or erased"
+  );
+
+  // FTP .nzb link must not set nzb: true (server rejects non-HTTP(S) nzb payloads with 400).
+  await vm.runInContext(
+    `sendToFirelink(["ftp://files.example/archive.nzb"], "", { filename: "archive.nzb", nzb: true })`,
+    fixture.context
+  );
+  assert.equal(sentPayloads.length, 2);
+  assert.equal(sentPayloads[1].nzb, undefined);
+});
+
+test("sendObservedMediaStream reports ambiguous delivery and deduplicates concurrent sends", async () => {
+  let resolveSend;
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  fixture.context.chrome.runtime.id = "firelink-ext-id";
+  fixture.context.chrome.runtime.getURL = (suffix = "") => `chrome-extension://firelink-ext-id/${suffix}`;
+  fixture.context.sendToFirelink = (_urls, _ref, opts) => new Promise(resolve => {
+    opts.onRequestMayHaveBeenSent?.();
+    resolveSend = resolve;
+  });
+
+  vm.runInContext(
+    `recordObservedMediaCandidate(
+      { tabId: 42, pageURL: "https://video.example/watch", canonicalURL: "https://video.example/watch" },
+      { url: "https://cdn.example/master.m3u8", kind: "hls", referer: "https://video.example/watch", headers: [], sequence: 1 }
+    )`,
+    fixture.context
+  );
+
+  const validSender = {
+    id: "firelink-ext-id",
+    url: "chrome-extension://firelink-ext-id/popup/popup.html"
+  };
+  let firstReply = null;
+  let dupReply = null;
+  fixture.listeners.message(
+    {
+      action: "sendObservedMediaStream",
+      tabId: 42,
+      pageUrl: "https://video.example/watch",
+      url: "https://cdn.example/master.m3u8"
+    },
+    validSender,
+    response => { firstReply = response; }
+  );
+  fixture.listeners.message(
+    {
+      action: "sendObservedMediaStream",
+      tabId: 42,
+      pageUrl: "https://video.example/watch",
+      url: "https://cdn.example/master.m3u8"
+    },
+    validSender,
+    response => { dupReply = response; }
+  );
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(JSON.stringify(dupReply)), { ok: false, ambiguous: true });
+
+  resolveSend(false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(JSON.stringify(firstReply)), { ok: false, ambiguous: true });
+});

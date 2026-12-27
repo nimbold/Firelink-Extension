@@ -36,11 +36,13 @@ hop-by-hop, and custom token headers are not forwarded. Firelink obtains media
 authentication through its configured media cookie source.
 
 Discovery is user-triggered, active-tab-only, bounded to eight seconds, and
-does not reload the page or fetch manifest bodies or key files. Observations
-are held in memory only for the active handoff and are not written to browser
-storage. On browsers that do not expose request/document identity to
-extensions, the extension does not use request-observed candidates and safely
-falls back to the canonical page URL.
+does not reload the page or fetch manifest bodies or key files. Observed
+candidate URLs for the active tab (up to twelve entries) are held only in
+volatile browser session memory so the popup can display detected streams for
+that page, are cleared when the tab navigates, closes, or the browser exits,
+and are never written to persistent storage. On browsers that do not expose
+request/document identity to extensions, the extension does not use
+request-observed candidates and safely falls back to the canonical page URL.
 
 ## Where information is sent
 

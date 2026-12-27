@@ -78,6 +78,7 @@ const PENDING_CAPTURE_RECOVERY_ALARM = "firelink-pending-capture-recovery";
 const PENDING_CAPTURE_RECOVERY_DELAY_MS = 30_000;
 const STATUS_BADGE_ALARM = "firelink-status-badge-sync";
 const RECENT_OBSERVED_MEDIA_MAX_PER_TAB = 12;
+const RECENT_OBSERVED_MEDIA_STORAGE_KEY = "recentObservedMediaByTabV1";
 let launchSession = null;
 let launchCleanup = Promise.resolve();
 let toggleCaptureMutation = Promise.resolve();
@@ -88,6 +89,9 @@ let pendingCaptureRecovery = null;
 const activeAutomaticCaptures = new Map();
 const activeMediaDiscoverySessions = new Map();
 const recentObservedMediaByTab = new Map();
+let recentObservedMediaHydrated = false;
+const inFlightObservedMediaStreams = new Set();
+const inFlightLocalTorrentHandoffs = new Set();
 const activeMediaFetchHandoffs = new Map();
 const mediaDiscoveryObserverRegistrations = new Map();
 const pendingMediaDocumentIdentityRequests = new Map();
@@ -248,6 +252,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
     }
     if (key === "language") {
       void updateContextMenuTitles();
+    }
+    if (key === "extensionToken" && !cachedSettings.extensionToken) {
+      updateActionBadge(0);
     }
   }
 });
@@ -813,9 +820,79 @@ function bindMediaDiscoveryDocument(session, documentId, frameId, windowId) {
   session.documentId = documentId;
   session.documentIds.add(documentId);
   session.contentDocumentBound = true;
+  seedInjectedFrameDocuments(session);
   drainPendingSnapshotEntries(session);
   drainPendingDocumentRequests(session);
   return true;
+}
+
+function drainPendingTargetFrameRequests(session) {
+  if (!session || session.closed || !session.snapshotSettled) {
+    return;
+  }
+  if (!Array.isArray(session.pendingTargetFrameRequests)
+    || session.pendingTargetFrameRequests.length === 0) {
+    return;
+  }
+  if (!session.targetDocumentToken && !session.targetInjectedIdentity) {
+    session.pendingTargetFrameRequests.length = 0;
+    return;
+  }
+  const waitingForTargetDocId = Boolean(
+    session.targetDocumentToken
+    && !session.targetDocumentId
+    && !session.targetInjectedIdentity
+    && session.documentIdSupported !== false
+  );
+  if (waitingForTargetDocId) {
+    return;
+  }
+  const queued = session.pendingTargetFrameRequests.splice(0);
+  for (const item of queued) {
+    const targetDocMatches = item.documentId
+      ? (session.targetDocumentId
+        ? item.documentId === session.targetDocumentId
+        : (session.targetInjectedIdentity && item.frameURL === session.fallbackURL))
+      : item.frameURL === session.fallbackURL;
+    if ((item.frameURL && item.frameURL !== session.fallbackURL) || !targetDocMatches) {
+      continue;
+    }
+    if (item.documentId) {
+      session.documentIdSupported = true;
+      session.pendingUnboundRequests.length = 0;
+      if (!session.documentIds.has(item.documentId)
+        && session.documentIds.size < MEDIA_DISCOVERY_MAX_DOCUMENTS) {
+        session.documentIds.add(item.documentId);
+      }
+    }
+    mergeMediaDiscoveryCandidate(session, item.candidate);
+  }
+}
+
+function seedInjectedFrameDocuments(session) {
+  const pending = session?.pendingInjectedFrameDocuments;
+  if (!pending
+    || !Array.isArray(pending.ids)
+    || pending.ids.length === 0
+    || pending.topURL !== session.canonicalURL) {
+    return;
+  }
+  if (pending.topDocumentId && session.documentId
+    && pending.topDocumentId !== session.documentId) {
+    return;
+  }
+  session.pendingInjectedFrameDocuments = null;
+  let added = false;
+  for (const frameDocId of pending.ids) {
+    if (session.documentIds.size >= MEDIA_DISCOVERY_MAX_DOCUMENTS) break;
+    if (!session.documentIds.has(frameDocId)) {
+      session.documentIds.add(frameDocId);
+      added = true;
+    }
+  }
+  if (added) {
+    drainPendingDocumentRequests(session);
+  }
 }
 
 function drainPendingSnapshotEntries(session) {
@@ -845,9 +922,10 @@ function drainPendingDocumentRequests(session) {
     progressed = false;
     const remaining = [];
     for (const item of session.pendingDocumentRequests) {
+      const docKnown = item.documentId && session.documentIds.has(item.documentId);
       const parentKnown = item.parentDocumentId && session.documentIds.has(item.parentDocumentId);
       const isSelectedTarget = session.targetDocumentId && item.documentId === session.targetDocumentId;
-      if (parentKnown || isSelectedTarget) {
+      if (docKnown || parentKnown || isSelectedTarget) {
         if (!session.documentIds.has(item.documentId)) {
           if (session.documentIds.size >= MEDIA_DISCOVERY_MAX_DOCUMENTS) continue;
           session.documentIds.add(item.documentId);
@@ -888,6 +966,7 @@ function bindMediaDiscoveryTabFallback(session, frameId, windowId) {
   if (session.documentIdSupported === true) return false;
   session.documentIdSupported = false;
   session.contentDocumentBound = true;
+  drainPendingTargetFrameRequests(session);
   drainPendingSnapshotEntries(session);
   const pendingUnbound = session.pendingUnboundRequests.splice(0);
   for (const item of pendingUnbound) {
@@ -929,6 +1008,7 @@ function handleMediaDocumentIdentityPort(port) {
           session.documentIds.add(documentId);
           drainPendingDocumentRequests(session);
         }
+        drainPendingTargetFrameRequests(session);
       }
       if (frameId === 0) {
         if (!documentId) {
@@ -980,19 +1060,49 @@ function mediaCandidatePriority(rawURL) {
   } catch {
     return 2;
   }
-  if (/(?:^|[/_.-])(?:subtitles?|captions?|webvtt|vtt|closed[_-]?captions?|audio[_-]?only|iframe[_-]?playlist|ad[_-]?break|preroll|midroll|bumper)(?:$|[/_.-])/.test(pathname)
-    || /\/(?:subs?|captions?|audio)\//.test(pathname)) {
+  if (/(?:^|[/_.-])(?:subtitles?|captions?|webvtt|vtt|closed[_-]?captions?|audio[_-]?only|audio[_-](?:track|stream|[a-z]{2,3}|\d+)|iframe[_-]?playlist|ad[_-]?break|preroll|midroll|bumper)(?:$|[/_.-])/.test(pathname)
+    || /\/(?:subs?|captions?|audio(?:[_-][a-z0-9-]+)?)\//.test(pathname)) {
     return 1;
   }
   return 2;
 }
 
-function isLikelyMasterPlaylist(rawURL) {
+function mediaMasterRank(rawURL) {
   try {
-    const pathname = new URL(rawURL).pathname.toLowerCase();
-    return /(?:^|[/_.-])(?:master|manifest|index|playlist)(?:$|[/_.-])/.test(pathname);
+    const parsed = new URL(rawURL);
+    const pathname = parsed.pathname.toLowerCase();
+    const segments = pathname.split("/").filter(Boolean);
+    const basename = segments.length > 0 ? segments[segments.length - 1] : "";
+    const parent = segments.length > 1 ? segments[segments.length - 2] : "";
+    const variantPattern = /(?:^|[_.-])(?:\d{3,4}p|chunklist|variant|audio(?:[_-]|$)|video[_-]?only|bw\d+|bitrate\d*)(?:$|[._-])/;
+    if (variantPattern.test(basename) || variantPattern.test(parent)) {
+      return 0;
+    }
+    if (/\.ism\/manifest(?:$|[/?])/.test(pathname)
+      || /(?:^|[_.-])(?:master|manifest)(?:$|[._-])/.test(basename)) {
+      return 2;
+    }
+    if (/(?:^|[_.-])(?:index|playlist)(?:$|[._-])/.test(basename)) {
+      return 1;
+    }
+    return 0;
   } catch {
-    return false;
+    return 0;
+  }
+}
+
+function isLikelyMasterPlaylist(rawURL) {
+  return mediaMasterRank(rawURL) > 0;
+}
+
+function mediaDirectoryScope(rawURL) {
+  try {
+    const parsed = new URL(rawURL);
+    const idx = parsed.pathname.lastIndexOf("/");
+    const dir = idx >= 0 ? parsed.pathname.slice(0, idx + 1) : "/";
+    return `${parsed.origin}${dir}`;
+  } catch {
+    return "";
   }
 }
 
@@ -1006,11 +1116,13 @@ function createMediaDiscoveryCandidate(rawURL, options = {}) {
   const observedAt = Number.isFinite(options.observedAt) ? options.observedAt : Date.now();
   const fallbackReferer = normalizeObservedMediaReferer(options.fallbackReferer);
   const observedReferer = normalizeObservedMediaReferer(options.referer);
+  const masterRank = mediaMasterRank(url);
   return {
     url,
     kind: mediaManifestKind(url),
     priority: mediaCandidatePriority(url),
-    likelyMaster: isLikelyMasterPlaylist(url),
+    masterRank,
+    likelyMaster: masterRank > 0,
     fromSnapshot: options.fromSnapshot === true,
     topFrame: frameId === 0,
     observedAt,
@@ -1023,18 +1135,39 @@ function createMediaDiscoveryCandidate(rawURL, options = {}) {
 
 function compareMediaDiscoveryCandidates(left, right) {
   // Never let a subtitle, caption, audio-only, or ad sub-playlist outrank a
-  // normal video/master manifest. Within normal manifests, prefer likely
-  // master playlists over single-variant child playlists (which lack quality
-  // selection and can be video-only on separated CMAF/HLS streams). Among
-  // peers of equal priority/master class, rank newer observations first; for
-  // same-timestamp snapshot entries, preserve earlier resource load order.
+  // normal video/master manifest. Within normal manifests, prefer explicit
+  // master playlists over generic index/playlist or single-variant children,
+  // while letting a much newer live stream from a distinct path/origin beat a
+  // stale preloaded snapshot teaser.
   const leftPriority = left.priority ?? 2;
   const rightPriority = right.priority ?? 2;
   if (leftPriority !== rightPriority) {
     return rightPriority - leftPriority;
   }
-  if (Boolean(left.likelyMaster) !== Boolean(right.likelyMaster)) {
-    return left.likelyMaster ? -1 : 1;
+  if (left.fromSnapshot !== right.fromSnapshot
+    && Math.abs((left.observedAt || 0) - (right.observedAt || 0)) >= 1500) {
+    const leftScope = mediaDirectoryScope(left.url);
+    const rightScope = mediaDirectoryScope(right.url);
+    const relatedScope = Boolean(
+      leftScope && rightScope
+      && (leftScope.startsWith(rightScope) || rightScope.startsWith(leftScope))
+    );
+    if (!relatedScope) {
+      const liveCandidate = left.fromSnapshot ? right : left;
+      const snapshotCandidate = left.fromSnapshot ? left : right;
+      if ((liveCandidate.observedAt || 0) - (snapshotCandidate.observedAt || 0) >= 1500) {
+        return left === liveCandidate ? -1 : 1;
+      }
+    }
+  }
+  const leftMasterRank = Number.isFinite(left.masterRank)
+    ? left.masterRank
+    : (left.likelyMaster ? 2 : 0);
+  const rightMasterRank = Number.isFinite(right.masterRank)
+    ? right.masterRank
+    : (right.likelyMaster ? 2 : 0);
+  if (leftMasterRank !== rightMasterRank) {
+    return rightMasterRank - leftMasterRank;
   }
   if (left.observedAt !== right.observedAt) {
     return right.observedAt - left.observedAt;
@@ -1077,6 +1210,76 @@ function mergeMediaDiscoveryCandidate(session, candidate) {
   }
 }
 
+function persistRecentObservedMediaSession() {
+  if (typeof chrome.storage?.session?.set !== "function") {
+    return;
+  }
+  const serialized = {};
+  for (const [tabId, bucket] of recentObservedMediaByTab.entries()) {
+    serialized[String(tabId)] = {
+      pageUrl: bucket.pageUrl,
+      updatedAt: bucket.updatedAt,
+      items: Array.from(bucket.map.values())
+    };
+  }
+  void callExtensionApi(chrome.storage.session, "set", [{
+    [RECENT_OBSERVED_MEDIA_STORAGE_KEY]: serialized
+  }]);
+}
+
+async function hydrateRecentObservedMediaFromSession() {
+  if (recentObservedMediaHydrated || typeof chrome.storage?.session?.get !== "function") {
+    recentObservedMediaHydrated = true;
+    return;
+  }
+  recentObservedMediaHydrated = true;
+  const result = await callExtensionApi(chrome.storage.session, "get", [[RECENT_OBSERVED_MEDIA_STORAGE_KEY]]);
+  const raw = result.ok ? result.value?.[RECENT_OBSERVED_MEDIA_STORAGE_KEY] : null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return;
+  }
+  for (const [tabKey, bucket] of Object.entries(raw)) {
+    const tabId = mediaDiscoveryTabId(Number(tabKey));
+    const pageUrl = normalizePageMediaURL(bucket?.pageUrl);
+    if (tabId === null || !pageUrl || recentObservedMediaByTab.has(tabId)) {
+      continue;
+    }
+    const map = new Map();
+    const items = Array.isArray(bucket?.items) ? bucket.items.slice(0, RECENT_OBSERVED_MEDIA_MAX_PER_TAB) : [];
+    for (const item of items) {
+      const url = normalizeMediaManifestURL(item?.url);
+      if (!url) continue;
+      map.set(url, {
+        url,
+        kind: item.kind || mediaManifestKind(url) || "media",
+        referer: normalizeObservedMediaReferer(item.referer, pageUrl),
+        headers: normalizeSafeMediaHeaders(item.headers),
+        masterRank: mediaMasterRank(url),
+        master: isLikelyMasterPlaylist(url),
+        priority: mediaCandidatePriority(url),
+        sequence: Number.isFinite(item.sequence) ? item.sequence : 0
+      });
+    }
+    if (map.size > 0) {
+      recentObservedMediaByTab.set(tabId, {
+        pageUrl,
+        updatedAt: Number.isFinite(bucket.updatedAt) ? bucket.updatedAt : Date.now(),
+        map
+      });
+    }
+  }
+}
+
+function clearObservedMediaForTab(tabId) {
+  const normalizedTabId = mediaDiscoveryTabId(tabId);
+  if (normalizedTabId === null) {
+    return;
+  }
+  if (recentObservedMediaByTab.delete(normalizedTabId)) {
+    persistRecentObservedMediaSession();
+  }
+}
+
 function recordObservedMediaCandidate(session, candidate) {
   const tabId = mediaDiscoveryTabId(session?.tabId);
   if (tabId === null || !candidate?.url) {
@@ -1091,19 +1294,34 @@ function recordObservedMediaCandidate(session, candidate) {
     ? existing
     : { pageUrl, updatedAt: Date.now(), map: new Map() };
   bucket.updatedAt = Date.now();
+  const prevItem = bucket.map.get(candidate.url);
+  const nextHeaders = normalizeSafeMediaHeaders(candidate.headers);
+  const preservedHeaders = nextHeaders.length > 0
+    ? nextHeaders
+    : (prevItem?.headers?.length > 0 ? prevItem.headers : []);
+  const preservedReferer = (candidate.hasObservedReferer && candidate.referer)
+    ? candidate.referer
+    : (prevItem?.hasObservedReferer && prevItem?.referer)
+    ? prevItem.referer
+    : (candidate.referer || prevItem?.referer || session.pageURL || pageUrl);
+  const rank = mediaMasterRank(candidate.url);
   bucket.map.set(candidate.url, {
     url: candidate.url,
     kind: candidate.kind || mediaManifestKind(candidate.url) || "media",
-    referer: candidate.referer || session.pageURL || pageUrl,
-    headers: normalizeSafeMediaHeaders(candidate.headers),
-    master: isLikelyMasterPlaylist(candidate.url),
+    referer: preservedReferer,
+    hasObservedReferer: Boolean(candidate.hasObservedReferer || prevItem?.hasObservedReferer),
+    headers: preservedHeaders,
+    masterRank: rank,
+    master: rank > 0,
     priority: mediaCandidatePriority(candidate.url),
-    sequence: candidate.sequence || 0
+    sequence: Math.max(candidate.sequence || 0, prevItem?.sequence || 0)
   });
   if (bucket.map.size > RECENT_OBSERVED_MEDIA_MAX_PER_TAB) {
     const sorted = Array.from(bucket.map.values()).sort((left, right) => {
       if (left.priority !== right.priority) return right.priority - left.priority;
-      if (Boolean(left.master) !== Boolean(right.master)) return left.master ? -1 : 1;
+      const lr = left.masterRank ?? (left.master ? 2 : 0);
+      const rr = right.masterRank ?? (right.master ? 2 : 0);
+      if (lr !== rr) return rr - lr;
       return right.sequence - left.sequence;
     });
     bucket.map = new Map(
@@ -1111,6 +1329,7 @@ function recordObservedMediaCandidate(session, candidate) {
     );
   }
   recentObservedMediaByTab.set(tabId, bucket);
+  persistRecentObservedMediaSession();
 }
 
 function getObservedMediaStreamsForTab(tabId, pageUrl) {
@@ -1126,7 +1345,9 @@ function getObservedMediaStreamsForTab(tabId, pageUrl) {
   return Array.from(bucket.map.values())
     .sort((left, right) => {
       if (left.priority !== right.priority) return right.priority - left.priority;
-      if (Boolean(left.master) !== Boolean(right.master)) return left.master ? -1 : 1;
+      const lr = left.masterRank ?? (left.master ? 2 : 0);
+      const rr = right.masterRank ?? (right.master ? 2 : 0);
+      if (lr !== rr) return rr - lr;
       return right.sequence - left.sequence;
     })
     .map(item => ({
@@ -1153,7 +1374,10 @@ function updateActionBadge(activeCount) {
   if (chrome.alarms?.create && chrome.alarms?.clear) {
     if (normalizedCount > 0) {
       try {
-        chrome.alarms.create(STATUS_BADGE_ALARM, { delayInMinutes: 1 });
+        const result = chrome.alarms.create(STATUS_BADGE_ALARM, { delayInMinutes: 1 });
+        if (result && typeof result.catch === "function") {
+          result.catch(() => {});
+        }
       } catch (error) {
         // Ignore alarm scheduling failures in restricted environments.
       }
@@ -1173,29 +1397,40 @@ async function syncActionBadgeFromDesktop() {
     const status = await FirelinkProtocol.fetchDesktopStatus(cachedSettings.extensionToken);
     updateActionBadge(status?.activeCount || 0);
   } catch (error) {
+    // Keep the polling alarm alive across transient 503 startup responses so
+    // the badge resumes updating once the desktop finishes initializing.
+    if (error?.serverReached && error.status === 503) {
+      return;
+    }
     updateActionBadge(0);
   }
 }
 
 function isExtensionPageSender(sender) {
   if (!sender || typeof sender !== "object") {
-    return true;
+    return false;
   }
-  if (chrome.runtime?.id && sender.id && sender.id !== chrome.runtime.id) {
+  if (chrome.runtime?.id && sender.id !== chrome.runtime.id) {
     return false;
   }
   const extensionOrigin = typeof chrome.runtime?.getURL === "function"
     ? chrome.runtime.getURL("")
     : "";
-  const hasVerifiedExtensionUrl = Boolean(
-    extensionOrigin
-    && typeof sender.url === "string"
-    && sender.url.startsWith(extensionOrigin)
-  );
-  if (typeof sender.url === "string" && extensionOrigin && !hasVerifiedExtensionUrl) {
-    return false;
+  if (extensionOrigin) {
+    const hasVerifiedExtensionUrl = typeof sender.url === "string"
+      && sender.url.startsWith(extensionOrigin);
+    if (!hasVerifiedExtensionUrl) {
+      return false;
+    }
+    if (typeof sender.origin === "string" && sender.origin) {
+      const expectedOrigin = extensionOrigin.replace(/\/+$/, "");
+      if (sender.origin !== expectedOrigin) {
+        return false;
+      }
+    }
+    return true;
   }
-  if (sender.tab && !hasVerifiedExtensionUrl) {
+  if (sender.tab) {
     return false;
   }
   return true;
@@ -1386,6 +1621,7 @@ function cancelMediaDiscoverySession(session) {
   session.invalidated = true;
   session.candidates.clear();
   session.pendingSnapshotURLs.length = 0;
+  clearObservedMediaForTab(session.tabId);
   finishMediaDiscoverySession(session);
 }
 
@@ -1427,7 +1663,12 @@ function observeMediaRequest(details) {
     fallbackReferer: session.fallbackReferer
   });
   if (session.targetFrameId !== null && frameId === session.targetFrameId) {
-    if (!session.snapshotSettled) {
+    const awaitingTargetBinding = !session.snapshotSettled
+      || (session.targetDocumentToken
+        && !session.targetDocumentId
+        && !session.targetInjectedIdentity
+        && session.documentIdSupported !== false);
+    if (awaitingTargetBinding) {
       if (candidate
         && candidate.url !== session.fallbackURL
         && Array.isArray(session.pendingTargetFrameRequests)
@@ -1484,7 +1725,9 @@ function observeMediaRequest(details) {
       }
       const parentDocumentId = mediaDiscoveryDocumentId(details?.parentDocumentId);
       const isSelectedTarget = session.targetDocumentId && documentId === session.targetDocumentId;
-      if (!isSelectedTarget && !session.documentIds.has(parentDocumentId)) {
+      if (!isSelectedTarget
+        && !session.documentIds.has(documentId)
+        && !session.documentIds.has(parentDocumentId)) {
         // Keep only bounded, sanitized candidates and document ancestry. A
         // non-media request can connect two frames arriving out of order.
         if (parentDocumentId && session.pendingDocumentRequests.length < MEDIA_DISCOVERY_MAX_CANDIDATES
@@ -1842,6 +2085,7 @@ function startMediaDiscoverySession(options = {}) {
     pendingUnboundRequests: [],
     pendingDocumentRequests: [],
     pendingTargetFrameRequests: [],
+    pendingInjectedFrameDocuments: null,
     candidates: new Map(),
     closed: false,
     invalidated: false,
@@ -1890,51 +2134,15 @@ function startMediaDiscoverySession(options = {}) {
     }
     session.targetDocumentToken = snapshot.documentToken || null;
     session.pendingSnapshotURLs = Array.isArray(snapshot.entries) ? snapshot.entries : snapshot.urls;
+    if (Array.isArray(snapshot.injectedFrameDocumentIds)
+      && snapshot.injectedFrameDocumentIds.length > 0) {
+      session.pendingInjectedFrameDocuments = {
+        ids: snapshot.injectedFrameDocumentIds,
+        topURL: snapshot.executeScriptTopURL,
+        topDocumentId: snapshot.injectedDocumentId
+      };
+    }
     session.snapshotSettled = true;
-    const drainPendingTargetFrameRequests = () => {
-      const queued = session.pendingTargetFrameRequests.splice(0);
-      for (const item of queued) {
-        const targetDocMatches = item.documentId
-          ? (session.targetDocumentId
-            ? item.documentId === session.targetDocumentId
-            : (session.targetInjectedIdentity && item.frameURL === session.fallbackURL))
-          : item.frameURL === session.fallbackURL;
-        if ((item.frameURL && item.frameURL !== session.fallbackURL) || !targetDocMatches) {
-          continue;
-        }
-        if (item.documentId) {
-          session.documentIdSupported = true;
-          session.pendingUnboundRequests.length = 0;
-          if (!session.documentIds.has(item.documentId)
-            && session.documentIds.size < MEDIA_DISCOVERY_MAX_DOCUMENTS) {
-            session.documentIds.add(item.documentId);
-          }
-        }
-        mergeMediaDiscoveryCandidate(session, item.candidate);
-      }
-    };
-    const seedInjectedFrameDocuments = () => {
-      if (!Array.isArray(snapshot.injectedFrameDocumentIds)
-        || snapshot.injectedFrameDocumentIds.length === 0
-        || snapshot.executeScriptTopURL !== session.canonicalURL) {
-        return;
-      }
-      if (snapshot.injectedDocumentId && session.documentId
-        && snapshot.injectedDocumentId !== session.documentId) {
-        return;
-      }
-      let added = false;
-      for (const frameDocId of snapshot.injectedFrameDocumentIds) {
-        if (session.documentIds.size >= MEDIA_DISCOVERY_MAX_DOCUMENTS) break;
-        if (!session.documentIds.has(frameDocId)) {
-          session.documentIds.add(frameDocId);
-          added = true;
-        }
-      }
-      if (added) {
-        drainPendingDocumentRequests(session);
-      }
-    };
     // In browsers where content_scripts / webRequest are stripped (e.g. Safari
     // MV3 preview) or on pre-existing tabs without an injected content script,
     // an executeScript URL match binds the initiating frame/document so
@@ -1950,22 +2158,24 @@ function startMediaDiscoverySession(options = {}) {
           session.documentIds.add(snapshot.injectedTargetDocumentId);
         }
       }
-      if (snapshot.injectedDocumentId) {
+      if (snapshot.injectedDocumentId && snapshot.executeScriptTopURL === session.canonicalURL) {
         session.injectedIdentity = true;
         session.documentIdSupported = true;
         session.pendingUnboundRequests.length = 0;
         bindMediaDiscoveryDocument(session, snapshot.injectedDocumentId, 0, session.windowId);
       } else if (snapshot.executeScriptTopURL === session.canonicalURL) {
+        session.injectedIdentity = true;
+        session.injectedIdentityUrlOnly = true;
         if (session.contentDocumentBound) {
-          session.injectedIdentity = true;
-          session.injectedIdentityUrlOnly = true;
           drainPendingSnapshotEntries(session);
         } else {
           bindMediaDiscoveryTabFallback(session, 0, session.windowId);
         }
       }
-      drainPendingTargetFrameRequests();
-      drainPendingDocumentRequests(session);
+      if (session.contentDocumentBound) {
+        drainPendingTargetFrameRequests(session);
+        drainPendingDocumentRequests(session);
+      }
       if (!chrome.webRequest?.onBeforeSendHeaders) {
         finishMediaDiscoverySession(session);
       }
@@ -1979,12 +2189,14 @@ function startMediaDiscoverySession(options = {}) {
         session.documentIdSupported = true;
         session.pendingUnboundRequests.length = 0;
         bindMediaDiscoveryDocument(session, snapshot.injectedDocumentId, 0, session.windowId);
-        seedInjectedFrameDocuments();
       } else if (!session.contentDocumentBound) {
         // Firefox 140-152 lacks InjectionResult.documentId on executeScript
         // results even though webRequest is available, and Safari MV3 strips
         // content_scripts/webRequest. Fall back to tab-level binding when the
-        // injected frame-0 URL matches the initiating page.
+        // injected frame-0 URL matches the initiating page and keep URL-only
+        // executeScript revalidation active if webRequest later supplies a docId.
+        session.injectedIdentity = true;
+        session.injectedIdentityUrlOnly = true;
         bindMediaDiscoveryTabFallback(session, 0, session.windowId);
       } else if (session.contentDocumentBound) {
         // Pre-existing tab where webRequest already bound documentId before
@@ -2000,7 +2212,7 @@ function startMediaDiscoverySession(options = {}) {
       return;
     }
     if (session.targetFrameId !== null && session.targetDocumentToken) {
-      drainPendingTargetFrameRequests();
+      drainPendingTargetFrameRequests(session);
     }
     if (!session.contentDocumentBound) {
       if (!chrome.webRequest?.onBeforeSendHeaders) {
@@ -2021,7 +2233,7 @@ function startMediaDiscoverySession(options = {}) {
       }
       return;
     }
-    seedInjectedFrameDocuments();
+    seedInjectedFrameDocuments(session);
     drainPendingSnapshotEntries(session);
     if (!chrome.webRequest?.onBeforeSendHeaders) {
       finishMediaDiscoverySession(session);
@@ -2139,7 +2351,7 @@ if (chrome.tabs?.onUpdated?.addListener) {
       if (bucket && (changeInfo?.status === "loading"
         || (typeof changeInfo?.url === "string"
           && normalizePageMediaURL(changeInfo.url) !== bucket.pageUrl))) {
-        recentObservedMediaByTab.delete(normalizedTabId);
+        clearObservedMediaForTab(normalizedTabId);
       }
     }
     const session = activeMediaDiscoverySessions.get(normalizedTabId);
@@ -2164,7 +2376,7 @@ if (chrome.tabs?.onRemoved?.addListener) {
     launchOriginTabByLaunchTabId.delete(tabId);
     const normalizedTabId = mediaDiscoveryTabId(tabId);
     if (normalizedTabId !== null) {
-      recentObservedMediaByTab.delete(normalizedTabId);
+      clearObservedMediaForTab(normalizedTabId);
     }
     cancelMediaDiscoveryForTab(tabId);
   });
@@ -2622,13 +2834,15 @@ async function markAmbiguousCapture(recordId) {
   notifyAmbiguousAutomaticCapture();
 }
 
-function beginAutomaticCapture(downloadId) {
+function beginAutomaticCapture(downloadId, initialItem = null) {
   if (!Number.isSafeInteger(downloadId) || downloadId < 0
     || activeAutomaticCaptures.has(downloadId)) {
     return null;
   }
   const session = {
     downloadId,
+    initialUrl: typeof initialItem?.url === "string" ? initialItem.url : "",
+    initialReferrer: typeof initialItem?.referrer === "string" ? initialItem.referrer : "",
     userResumed: false,
     awaitingPauseConfirmation: false,
     pauseConfirmed: false,
@@ -2643,6 +2857,7 @@ function beginAutomaticCapture(downloadId) {
     handoffMayHaveBeenSent: false,
     cleanupStarted: false,
     cleanupTerminalExpected: false,
+    settleDeadline: Date.now() + CAPTURE_FILENAME_SETTLE_TIMEOUT_MS,
     pendingChangeReconciliation: Promise.resolve()
   };
   activeAutomaticCaptures.set(downloadId, session);
@@ -2831,6 +3046,7 @@ async function reconcileActiveAutomaticCaptureState(downloadId, session) {
       terminalState: downloadItem.state
     });
     settleDownloadFilenameWait(downloadId);
+    settleDownloadMetadataWait(downloadId);
   }
 }
 
@@ -2867,7 +3083,7 @@ async function findOwnedAutomaticDownload(
   if (isTerminalDownload(downloadItem)) {
     if (allowCompletedTorrent
       && downloadItem.state === "complete"
-      && isDefiniteTorrentDownload(record, downloadItem, session.observedDownloadFields)) {
+      && isDefiniteCompletedMetadataDownload(record, downloadItem, session.observedDownloadFields)) {
       markAutomaticCaptureCompletedTorrent(session);
       return downloadItem;
     }
@@ -2877,11 +3093,11 @@ async function findOwnedAutomaticDownload(
   // The completion event is authoritative for this browser-owned download.
   // A search immediately after that event can briefly expose the previous
   // in-progress snapshot, especially for very small files. Keep the verified
-  // torrent handoff alive without issuing a pause/cancel/erase action against
-  // that stale snapshot.
+  // torrent/NZB pointer handoff alive without issuing a pause/cancel/erase
+  // action against that stale snapshot.
   if (allowCompletedTorrent
     && session.terminalState === "complete"
-    && isDefiniteTorrentDownload(record, downloadItem, session.observedDownloadFields)) {
+    && isDefiniteCompletedMetadataDownload(record, downloadItem, session.observedDownloadFields)) {
     markAutomaticCaptureCompletedTorrent(session);
     return downloadItem;
   }
@@ -2919,7 +3135,7 @@ async function findOwnedAutomaticDownload(
         if (isTerminalDownload(downloadItem)) {
           if (allowCompletedTorrent
             && downloadItem.state === "complete"
-            && isDefiniteTorrentDownload(record, downloadItem, session.observedDownloadFields)) {
+            && isDefiniteCompletedMetadataDownload(record, downloadItem, session.observedDownloadFields)) {
             markAutomaticCaptureCompletedTorrent(session);
             return downloadItem;
           }
@@ -2928,7 +3144,7 @@ async function findOwnedAutomaticDownload(
         }
         if (allowCompletedTorrent
           && session.terminalState === "complete"
-          && isDefiniteTorrentDownload(record, downloadItem, session.observedDownloadFields)) {
+          && isDefiniteCompletedMetadataDownload(record, downloadItem, session.observedDownloadFields)) {
           markAutomaticCaptureCompletedTorrent(session);
           return downloadItem;
         }
@@ -3571,9 +3787,22 @@ function isDefiniteTorrentDownload(record, downloadItem, observedFields = {}) {
     || isTorrentDownload(observedRecord, observedRecord.filename);
 }
 
+function isHttpOrHttpsURL(value) {
+  try {
+    return ["http:", "https:"].includes(new URL(value).protocol);
+  } catch (error) {
+    return false;
+  }
+}
+
+function isDefiniteCompletedMetadataDownload(record, downloadItem, observedFields = {}) {
+  return isDefiniteTorrentDownload(record, downloadItem, observedFields)
+    || isDefiniteNzbDownload(record, downloadItem, observedFields);
+}
+
 function isCompletedTorrentDownload(record, downloadItem, observedFields = {}) {
   return downloadItem?.state === "complete"
-    && isDefiniteTorrentDownload(record, downloadItem, observedFields);
+    && isDefiniteCompletedMetadataDownload(record, downloadItem, observedFields);
 }
 
 function settleDownloadMetadataWait(downloadId) {
@@ -3586,8 +3815,19 @@ function settleDownloadMetadataWait(downloadId) {
   pending.resolve();
 }
 
-function waitForDownloadRuleMetadata(downloadId, isResolved) {
+function waitForDownloadRuleMetadata(
+  downloadId,
+  isResolved,
+  timeoutMs = CAPTURE_FILENAME_SETTLE_TIMEOUT_MS
+) {
   if (typeof isResolved === "function" && isResolved()) {
+    return {
+      promise: Promise.resolve(),
+      cancel: () => {}
+    };
+  }
+  const boundedTimeoutMs = Number.isFinite(timeoutMs) ? Math.max(0, Math.trunc(timeoutMs)) : 0;
+  if (boundedTimeoutMs <= 0) {
     return {
       promise: Promise.resolve(),
       cancel: () => {}
@@ -3600,7 +3840,7 @@ function waitForDownloadRuleMetadata(downloadId, isResolved) {
   });
   const timeout = setTimeout(
     () => settleDownloadMetadataWait(downloadId),
-    CAPTURE_FILENAME_SETTLE_TIMEOUT_MS
+    boundedTimeoutMs
   );
   pendingDownloadMetadataWaits.set(downloadId, {
     resolve: resolveWait,
@@ -3719,6 +3959,7 @@ async function sendToFirelink(urls, referer = "", options = {}) {
   const isNzb = options.media !== true
     && !isTorrent
     && normalizedURLs.length === 1
+    && isHttpOrHttpsURL(normalizedURLs[0])
     && (options.nzb === true || containsNzbURL || isNzbFilename(options.filename));
   if (hasTorrentBytes && (options.media === true || !isTorrent)) {
     return false;
@@ -4008,7 +4249,7 @@ async function handleAutomaticCapture(
   existingSession = null
 ) {
   const record = pendingRecord || createPendingCaptureRecord(downloadItem);
-  const session = existingSession || beginAutomaticCapture(record.id);
+  const session = existingSession || beginAutomaticCapture(record.id, downloadItem);
   if (!session) {
     filenameWait?.cancel();
     return;
@@ -4094,7 +4335,15 @@ async function handleAutomaticCapture(
       return decision.definitive === true;
     };
     if (!pendingRuleCheck()) {
-      const metadataWait = waitForDownloadRuleMetadata(record.id, pendingRuleCheck);
+      const remainingSettleMs = Math.max(
+        0,
+        (session.settleDeadline || (Date.now() + CAPTURE_FILENAME_SETTLE_TIMEOUT_MS)) - Date.now()
+      );
+      const metadataWait = waitForDownloadRuleMetadata(
+        record.id,
+        pendingRuleCheck,
+        remainingSettleMs
+      );
       await metadataWait.promise;
       currentDownload = await findOwnedAutomaticDownload(record, session, {
         allowCompletedTorrent: true
@@ -4522,12 +4771,15 @@ async function recoverPendingCaptures() {
             downloadItem = refreshedDownloadItem;
           }
 
-          const recoveredTorrentDownload = isCompletedTorrentDownload(record, downloadItem);
-          if (recoveredTorrentDownload
+          const recoveredMetadataDownload = isCompletedTorrentDownload(record, downloadItem);
+          const recoveredIsTorrent = isDefiniteTorrentDownload(record, downloadItem);
+          const recoveredIsNzb = !recoveredIsTorrent && isDefiniteNzbDownload(record, downloadItem);
+          if (recoveredMetadataDownload
             && evaluateAutomaticCaptureCandidate(
               buildCaptureRuleCandidate(record, downloadItem, null, {
                 settled: true,
-                isTorrent: true
+                isTorrent: recoveredIsTorrent,
+                isNzb: recoveredIsNzb
               })
             ).allowed) {
             const recoveredDownloadItem = {
@@ -5325,6 +5577,11 @@ async function sendBrowserLocalTorrentFromContextMenu(info, tab) {
   }
 
   const frameId = contextMenuFrameId(info);
+  const dedupKey = `${tabId}\0${frameId}\0${info.linkUrl || ""}`;
+  if (inFlightLocalTorrentHandoffs.has(dedupKey)) {
+    return;
+  }
+  inFlightLocalTorrentHandoffs.add(dedupKey);
   const args = [tabId, { action: "extractBrowserLocalTorrentV1", url: info.linkUrl }, { frameId }];
   const keepAlive = connectMediaDiscoveryKeepAlive(tabId);
   try {
@@ -5354,6 +5611,7 @@ async function sendBrowserLocalTorrentFromContextMenu(info, tab) {
       filename: typeof payload.filename === "string" ? payload.filename : "download.torrent"
     });
   } finally {
+    inFlightLocalTorrentHandoffs.delete(dedupKey);
     releaseMediaDiscoveryKeepAlive(keepAlive);
   }
 }
@@ -5433,6 +5691,17 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       sendResponse({ ok: false, streams: [] });
       return false;
     }
+    if (recentObservedMediaByTab.size === 0
+      && !recentObservedMediaHydrated
+      && typeof chrome.storage?.session?.get === "function") {
+      void hydrateRecentObservedMediaFromSession()
+        .then(() => sendResponse({
+          ok: true,
+          streams: getObservedMediaStreamsForTab(request.tabId, request.pageUrl)
+        }))
+        .catch(() => sendResponse({ ok: true, streams: [] }));
+      return true;
+    }
     const streams = getObservedMediaStreamsForTab(request.tabId, request.pageUrl);
     sendResponse({ ok: true, streams });
     return false;
@@ -5444,26 +5713,72 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
       return false;
     }
     const tabId = mediaDiscoveryTabId(request.tabId);
+    const windowId = mediaDiscoveryWindowId(request.windowId);
     const streamUrl = normalizeMediaManifestURL(request.url) || normalizePageMediaURL(request.url);
     const canonicalPage = normalizePageMediaURL(request.pageUrl);
-    const bucket = tabId !== null ? recentObservedMediaByTab.get(tabId) : null;
-    const matched = streamUrl && canonicalPage && bucket && bucket.pageUrl === canonicalPage
-      ? bucket.map?.get(streamUrl) || null
-      : null;
-    if (!matched) {
+    if (tabId === null || !streamUrl || !canonicalPage) {
       sendResponse({ ok: false });
       return false;
     }
-    const referer = matched.referer || canonicalPage || "";
-    const headers = matched.headers || undefined;
-    void sendToFirelink([matched.url], referer, {
-      media: true,
-      mediaHeaders: headers,
-      notifyOnSuccess: false,
-      notifyOnFailure: false
-    }).then(accepted => {
-      sendResponse({ ok: accepted === true });
-    }).catch(() => sendResponse({ ok: false }));
+    const needsHydration = recentObservedMediaByTab.size === 0
+      && !recentObservedMediaHydrated
+      && typeof chrome.storage?.session?.get === "function";
+    const lookupMatched = () => {
+      const bucket = recentObservedMediaByTab.get(tabId);
+      return bucket && bucket.pageUrl === canonicalPage
+        ? bucket.map?.get(streamUrl) || null
+        : null;
+    };
+    const sendMatched = async (matched) => {
+      if (!matched) {
+        return { ok: false };
+      }
+      const dedupKey = `${tabId}\0${canonicalPage}\0${matched.url}`;
+      if (inFlightObservedMediaStreams.has(dedupKey)) {
+        return { ok: false, ambiguous: true };
+      }
+      inFlightObservedMediaStreams.add(dedupKey);
+      const keepAlivePort = connectMediaDiscoveryKeepAlive(tabId);
+      let requestMayHaveBeenSent = false;
+      try {
+        const referer = matched.referer || canonicalPage || "";
+        const headers = matched.headers?.length > 0 ? matched.headers : undefined;
+        const accepted = await sendToFirelink([matched.url], referer, {
+          tabId,
+          windowId,
+          media: true,
+          mediaHeaders: headers,
+          notifyOnSuccess: false,
+          notifyOnFailure: false,
+          onRequestMayHaveBeenSent: () => {
+            requestMayHaveBeenSent = true;
+          }
+        });
+        return accepted === true
+          ? { ok: true, ambiguous: false }
+          : { ok: false, ambiguous: requestMayHaveBeenSent };
+      } catch (error) {
+        return { ok: false, ambiguous: requestMayHaveBeenSent };
+      } finally {
+        inFlightObservedMediaStreams.delete(dedupKey);
+        releaseMediaDiscoveryKeepAlive(keepAlivePort);
+      }
+    };
+    if (!needsHydration) {
+      const matched = lookupMatched();
+      if (!matched) {
+        sendResponse({ ok: false });
+        return false;
+      }
+      void sendMatched(matched)
+        .then(result => sendResponse(result))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+    void hydrateRecentObservedMediaFromSession()
+      .then(() => sendMatched(lookupMatched()))
+      .then(result => sendResponse(result))
+      .catch(() => sendResponse({ ok: false }));
     return true;
   }
 
@@ -5755,12 +6070,31 @@ chrome.downloads?.onChanged?.addListener(change => {
   const state = change.state?.current;
   const terminal = isTerminalDownloadChange(change);
   const resumed = change.paused?.current === false && !terminal;
-  const terminalMetadataDefinitelyTorrent = isTorrentMime(change.mime?.current)
-    || isTorrentURL(change.finalUrl?.current);
-  if (resumed || terminalMetadataDefinitelyTorrent) {
+  const terminalMetadataDefinitelyPointer = isTorrentMime(change.mime?.current)
+    || isTorrentURL(change.finalUrl?.current)
+    || isNzbMime(change.mime?.current)
+    || isNzbURL(change.finalUrl?.current);
+  const earlyExcluded = Boolean(
+    activeSession
+    && activeSession.initialUrl
+    && pendingDownloadFilenameWaits.has(change.id)
+    && Object.keys(fields).length > 0
+    && (() => {
+      const decision = evaluateAutomaticCaptureCandidate(
+        buildCaptureRuleCandidate(
+          { url: activeSession.initialUrl, referrer: activeSession.initialReferrer },
+          null,
+          activeSession.observedDownloadFields,
+          { settled: false }
+        )
+      );
+      return !decision.allowed && decision.definitive && decision.reason !== "policy-disabled";
+    })()
+  );
+  if (resumed || terminalMetadataDefinitelyPointer || earlyExcluded) {
     settleDownloadFilenameWait(change.id);
   }
-  if (resumed || terminal || terminalMetadataDefinitelyTorrent) {
+  if (resumed || terminal || terminalMetadataDefinitelyPointer || earlyExcluded) {
     settleDownloadMetadataWait(change.id);
   } else {
     const metadataWait = pendingDownloadMetadataWaits.get(change.id);
@@ -5824,7 +6158,7 @@ chrome.downloads?.onCreated?.addListener(async downloadItem => {
   if (isHistoricalDownloadOnCreated(downloadItem)) {
     return;
   }
-  const session = beginAutomaticCapture(downloadItem?.id);
+  const session = beginAutomaticCapture(downloadItem?.id, downloadItem);
   if (!session) {
     return;
   }
@@ -5910,9 +6244,9 @@ chrome.downloads?.onCreated?.addListener(async downloadItem => {
         allowCompletedTorrent: true
       });
     }
-    const isCompletedTorrent = completedTorrent
-      || isDefiniteTorrentDownload(record, downloadItem, session.observedDownloadFields);
-    if (isCompletedTorrent) {
+    const isCompletedPointer = completedTorrent
+      || isDefiniteCompletedMetadataDownload(record, downloadItem, session.observedDownloadFields);
+    if (isCompletedPointer) {
       await handleAutomaticCapture(downloadItem, filenameWait, record, session);
       return;
     }
@@ -5975,25 +6309,40 @@ chrome.downloads?.onCreated?.addListener(async downloadItem => {
 });
 
 if (chrome.commands?.onCommand?.addListener) {
-  chrome.commands.onCommand.addListener(command => {
+  chrome.commands.onCommand.addListener((command, commandTab) => {
     if (command === "fetch-media") {
-      void callExtensionApi(chrome.tabs, "query", [{ active: true, currentWindow: true }])
-        .then(result => {
-          const tab = result.ok && Array.isArray(result.value) ? result.value[0] || null : null;
-          if (!tab || !normalizePageMediaURL(tab.url)) {
-            notify(
-              backgroundText("notifications", "mediaTitle", "Firelink Media Fetch"),
-              backgroundText(
-                "notifications",
-                "mediaOpenPage",
-                "Open a normal web page, then try Fetch media again."
-              )
-            );
-            return;
-          }
-          return fetchMediaForTab(tab, { notifyOnSuccess: true });
-        })
-        .catch(() => {});
+      void (async () => {
+        await settingsLoaded;
+        let tab = commandTab && normalizePageMediaURL(commandTab.url) ? commandTab : null;
+        if (!tab) {
+          const lastFocused = await callExtensionApi(chrome.tabs, "query", [{
+            active: true,
+            lastFocusedWindow: true
+          }]);
+          tab = lastFocused.ok && Array.isArray(lastFocused.value)
+            ? lastFocused.value[0] || null
+            : null;
+        }
+        if (!tab) {
+          const current = await callExtensionApi(chrome.tabs, "query", [{
+            active: true,
+            currentWindow: true
+          }]);
+          tab = current.ok && Array.isArray(current.value) ? current.value[0] || null : null;
+        }
+        if (!tab || !normalizePageMediaURL(tab.url)) {
+          notify(
+            backgroundText("notifications", "mediaTitle", "Firelink Media Fetch"),
+            backgroundText(
+              "notifications",
+              "mediaOpenPage",
+              "Open a normal web page, then try Fetch media again."
+            )
+          );
+          return;
+        }
+        return fetchMediaForTab(tab, { notifyOnSuccess: true });
+      })().catch(() => {});
       return;
     }
 

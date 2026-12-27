@@ -946,3 +946,148 @@ test("popup uses savedToken during unsaved edits, deduplicates in-flight control
 
   windowListeners.pagehide?.();
 });
+
+test("popup locks ambiguous observed stream sends and maps control 426 to updateRequired", async () => {
+  const elements = new Map();
+  let domReady;
+  const windowListeners = {};
+  const makeEl = (tag = "div") => ({
+    tagName: tag.toUpperCase(),
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: "",
+    textContent: "",
+    title: "",
+    dir: "",
+    className: "",
+    dataset: {},
+    style: {},
+    children: [],
+    listeners: {},
+    classList: {
+      values: new Set(),
+      add(...items) { items.forEach(i => this.values.add(i)); },
+      remove(...items) { items.forEach(i => this.values.delete(i)); },
+      contains(item) { return this.values.has(item); }
+    },
+    addEventListener(type, listener) { this.listeners[type] = listener; },
+    setAttribute() {},
+    querySelector() { return makeEl(); },
+    appendChild(child) { this.children.push(child); return child; },
+    replaceChildren(...items) { this.children = [...items]; }
+  });
+  for (const id of [
+    "global-toggle", "site-toggle", "site-setting-row", "current-hostname",
+    "capture-rules-btn", "capture-rules-label", "capture-rules-summary",
+    "settings-toggle", "settings-panel", "language-label", "theme-label",
+    "language-select", "theme-select", "connection-status", "extension-token",
+    "save-token-btn", "pairing-section", "pairing-content", "pairing-toggle-btn",
+    "pairing-desc", "fetch-media-btn", "media-status", "fetch-media-label",
+    "capture-downloads-label", "disable-on-site-label", "pairing-label",
+    "capture-downloads-row",
+    "detected-streams-section", "detected-streams-heading", "detected-streams-list",
+    "transfers-card", "transfers-heading", "transfers-speed", "speed-limit-pill",
+    "transfers-list", "pause-all-btn", "resume-all-btn", "open-app-btn"
+  ]) {
+    elements.set(id, makeEl());
+  }
+  const statusText = makeEl("span");
+  elements.get("connection-status").querySelector = () => statusText;
+
+  let resolveStreamSend;
+  const context = vm.createContext({
+    console,
+    URL,
+    setTimeout,
+    clearTimeout,
+    navigator: { language: "he" },
+    window: {
+      matchMedia: () => ({ matches: true, addEventListener() {} }),
+      addEventListener(type, fn) { windowListeners[type] = fn; }
+    },
+    document: {
+      documentElement: { lang: "", dir: "", dataset: {}, style: {} },
+      activeElement: null,
+      addEventListener(type, listener) { if (type === "DOMContentLoaded") domReady = listener; },
+      getElementById(id) { return elements.get(id) || null; },
+      querySelectorAll() { return []; },
+      createElement(tag) { return makeEl(tag); }
+    },
+    FirelinkPopupI18n: popupI18n,
+    FirelinkCaptureRules: captureRulesApi,
+    FirelinkProtocol: {
+      async signedFetch() { return { ok: true, status: 200 }; },
+      async fetchDesktopStatus() {
+        return {
+          activeCount: 1,
+          queuedCount: 0,
+          totalDownloadSpeedBps: 1024,
+          speedLimit: "",
+          activeTransfers: [{ id: "dl-1", fileName: "movie.mkv", fraction: 0.5, speed: "1 MB/s" }]
+        };
+      },
+      async sendDesktopControl() {
+        const error = new Error("Update required");
+        error.status = 426;
+        error.serverReached = true;
+        throw error;
+      }
+    },
+    chrome: {
+      runtime: {
+        lastError: null,
+        getManifest: () => ({ permissions: ["downloads"], content_scripts: [{}] }),
+        sendMessage(message, cb) {
+          if (message.action === "getObservedMediaStreams") {
+            cb?.({ ok: true, streams: [{ url: "https://cdn.example/master.m3u8", kind: "hls", master: true }] });
+            return;
+          }
+          if (message.action === "sendObservedMediaStream") {
+            resolveStreamSend = cb;
+            return;
+          }
+          cb?.({ ok: true });
+        }
+      },
+      tabs: {
+        query(_query, cb) {
+          cb?.([{ id: 7, windowId: 1, url: "https://video.example/watch", active: true }]);
+        }
+      },
+      storage: {
+        onChanged: { addListener() {} },
+        local: {
+          get(_keys, cb) {
+            cb?.({ extensionToken: "saved-token", language: "he", globalCapture: true, siteToggles: {} });
+          },
+          set(_val, cb) { cb?.(); }
+        }
+      }
+    }
+  });
+
+  vm.runInContext(popupSource, context);
+  domReady();
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  // Verify RTL BiDi isolation on stream label and transfer stat.
+  const streamRow = elements.get("detected-streams-list").children[0];
+  assert.equal(streamRow.children[1].dir, "ltr");
+  const transferTop = elements.get("transfers-list").children[0].children[0];
+  assert.equal(transferTop.children[1].dir, "ltr");
+
+  // Click Send -> button stays disabled and ambiguous reply keeps it locked.
+  streamRow.children[2].listeners.click();
+  assert.equal(elements.get("detected-streams-list").children[0].children[2].disabled, true);
+  resolveStreamSend({ ok: false, ambiguous: true });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(elements.get("detected-streams-list").children[0].children[2].disabled, true);
+
+  // HTTP 426 on /control must map to updateRequired (not offline).
+  elements.get("resume-all-btn").listeners.click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(statusText.textContent, popupI18n.catalogs.he.notifications.updateTitle);
+
+  windowListeners.pagehide?.();
+});

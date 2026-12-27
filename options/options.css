@@ -19,6 +19,7 @@
   --warning-border: rgba(255, 179, 64, 0.35);
   --warning-text: #ffd180;
   --error-text: #ff7b72;
+  --success-text: #4ade80;
   --shadow-color: rgba(0, 0, 0, 0.26);
 }
 
@@ -43,6 +44,7 @@
   --warning-border: rgba(201, 92, 0, 0.3);
   --warning-text: #8c3d00;
   --error-text: #c62828;
+  --success-text: #15803d;
   --shadow-color: rgba(0, 0, 0, 0.08);
 }
 
@@ -67,6 +69,7 @@
   --warning-border: rgba(241, 250, 140, 0.34);
   --warning-text: #f1fa8c;
   --error-text: #ff5555;
+  --success-text: #50fa7b;
   --shadow-color: rgba(15, 16, 22, 0.38);
 }
 
@@ -91,6 +94,7 @@
   --warning-border: rgba(235, 203, 139, 0.34);
   --warning-text: #ebcb8b;
   --error-text: #bf616a;
+  --success-text: #a3be8c;
   --shadow-color: rgba(20, 25, 35, 0.36);
 }
 
@@ -416,6 +420,10 @@ button:focus-visible {
   margin: 0;
   font-size: 12px;
   color: var(--error-text);
+}
+
+.field-feedback[data-tone="success"] {
+  color: var(--success-text);
 }
 
 .chip-list {

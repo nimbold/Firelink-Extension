@@ -11,6 +11,7 @@
   const SERVER_PORT_HEADER = "X-Firelink-Server-Port";
   const SERVER_SESSION_HEADER = "X-Firelink-Server-Session";
   const SESSION_BINDING_HEADER = "X-Firelink-Session-Binding";
+  const ROUTE_SIGNED_HEADER = "X-Firelink-Route-Signed";
   const SERVER_PROOF_PREFIX = "firelink-server-proof";
   // Version 4 remains the baseline discovery contract for ordinary downloads.
   // Version 7 adds the explicit two-phase media handoff contract; the
@@ -67,15 +68,16 @@
     timestamp,
     body,
     serverSession = "",
-    clientNonce = ""
+    clientNonce = "",
+    route = ""
   ) {
     const nonceBinding = clientNonce ? `\n${clientNonce}` : "";
-    const sessionBinding = serverSession
-      ? `\n${serverSession}\n`
-      : (clientNonce ? "\n" : "");
+    const sessionBinding = serverSession ? `\n${serverSession}` : "";
+    const routeBinding = route ? `\n${route}` : "";
+    const separator = (nonceBinding || sessionBinding || routeBinding) ? "\n" : "";
     return generateHMACMessage(
       token,
-      timestamp + nonceBinding + sessionBinding + body
+      timestamp + nonceBinding + sessionBinding + routeBinding + separator + body
     );
   }
 
@@ -177,12 +179,15 @@
       ? options.clientNonce
       : "";
     const useSignedNonce = Boolean(clientNonce) && options.nonceSigned === true;
+    const useSignedRoute = options.routeSigned === true;
+    const signedRoute = useSignedRoute ? `${method.toUpperCase()} ${path}` : "";
     const signature = await generateHMAC(
       token,
       timestamp,
       body,
       serverSession,
-      useSignedNonce ? clientNonce : ""
+      useSignedNonce ? clientNonce : "",
+      signedRoute
     );
     const controller = options.controller || new AbortController();
     const timeout = setTimeout(
@@ -199,6 +204,9 @@
     }
     if (useSignedNonce) {
       headers[NONCE_SIGNED_HEADER] = "1";
+    }
+    if (useSignedRoute) {
+      headers[ROUTE_SIGNED_HEADER] = "1";
     }
     if (serverSession) {
       headers[SERVER_SESSION_HEADER] = serverSession;
@@ -331,6 +339,13 @@
     if (path === "/ping") {
       return server.response;
     }
+    if (options.requireSessionBinding === true && !server.serverSession) {
+      throw new FirelinkRequestError(
+        "Firelink desktop app session could not be verified",
+        426,
+        true
+      );
+    }
     const timestamp = nextRequestTimestamp();
     const nonce = generateNonce();
     let response;
@@ -387,12 +402,17 @@
       const response = await signedFetch("/status", token, {
         method: "GET",
         requiredProtocolVersion: STATUS_PROTOCOL_VERSION,
+        nonceSigned: true,
+        routeSigned: true,
+        requireSessionBinding: true,
         timeoutMs: 2500
       });
       const data = await response.json();
       return data && typeof data === "object" ? data : null;
     } catch (error) {
-      if (error instanceof FirelinkRequestError && error.status === 426) {
+      if (error instanceof FirelinkRequestError
+        && error.status === 426
+        && error.code === "protocol-version") {
         return null;
       }
       throw error;
@@ -404,6 +424,9 @@
       method: "POST",
       payload: { action },
       requiredProtocolVersion: STATUS_PROTOCOL_VERSION,
+      nonceSigned: true,
+      routeSigned: true,
+      requireSessionBinding: true,
       timeoutMs: 4000
     });
     return response;
@@ -418,6 +441,7 @@
     CLIENT_NONCE_HEADER,
     SERVER_PROOF_HEADER,
     SERVER_PORT_HEADER,
+    ROUTE_SIGNED_HEADER,
     SERVER_SESSION_HEADER,
     SESSION_BINDING_HEADER,
     PROTOCOL_VERSION,

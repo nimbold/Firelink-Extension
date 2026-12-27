@@ -540,6 +540,29 @@
     };
   }
 
+  const CAPTURE_RULE_FIELDS = Object.freeze([
+    "mode",
+    "minFileSizeEnabled",
+    "minFileSizeValue",
+    "minFileSizeUnit",
+    "extensions",
+    "domains",
+    "excludeMinSizeEnabled",
+    "excludeMinSizeValue",
+    "excludeMinSizeUnit",
+    "excludedExtensions",
+    "excludedDomains"
+  ]);
+
+  function hasRecognizedRuleField(candidate) {
+    return Boolean(
+      candidate
+      && typeof candidate === "object"
+      && !Array.isArray(candidate)
+      && CAPTURE_RULE_FIELDS.some(field => Object.prototype.hasOwnProperty.call(candidate, field))
+    );
+  }
+
   function parseImportedRulesPayload(input) {
     let parsed = input;
     if (typeof input === "string") {
@@ -552,19 +575,19 @@
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { ok: false, error: "invalid-format" };
     }
+    if (parsed.version !== undefined && parsed.version !== 1) {
+      return { ok: false, error: "unsupported-version" };
+    }
     const rawRules = parsed.captureRules && typeof parsed.captureRules === "object" && !Array.isArray(parsed.captureRules)
-      ? parsed.captureRules
-      : (Object.prototype.hasOwnProperty.call(parsed, "mode")
-          || Object.prototype.hasOwnProperty.call(parsed, "extensions")
-          || Object.prototype.hasOwnProperty.call(parsed, "domains")
-          || Object.prototype.hasOwnProperty.call(parsed, "excludedExtensions")
-          || Object.prototype.hasOwnProperty.call(parsed, "excludedDomains")
-          || Object.prototype.hasOwnProperty.call(parsed, "minFileSizeEnabled")
-          || Object.prototype.hasOwnProperty.call(parsed, "excludeMinSizeEnabled"))
-      ? parsed
-      : null;
+      ? (hasRecognizedRuleField(parsed.captureRules) ? parsed.captureRules : null)
+      : (hasRecognizedRuleField(parsed) ? parsed : null);
     if (!rawRules) {
       return { ok: false, error: "missing-rules" };
+    }
+    if (Object.prototype.hasOwnProperty.call(rawRules, "mode")
+      && rawRules.mode !== "all"
+      && rawRules.mode !== "rules") {
+      return { ok: false, error: "invalid-mode" };
     }
     const captureRules = normalizeCaptureRules(rawRules);
     let disabledSites = null;
