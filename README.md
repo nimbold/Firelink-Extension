@@ -14,13 +14,13 @@
 
 ## What it does
 
-Firelink Companion sends browser downloads, selected links, media pages, magnet links, and torrent metadata to the native [Firelink](https://github.com/nimbold/Firelink) app.
+Firelink Companion connects your browser to the native [Firelink](https://github.com/nimbold/Firelink) app—capturing downloads, selected links, media streams, torrents, magnets, and `.nzb` files while showing live transfers in the popup.
 
-Captured links open Firelink's Add window first (or start automatically when enabled in Firelink). You can review them before starting or queuing a download.
+Captured links open Firelink's Add window first (or start automatically when enabled in Firelink).
 
 ## Status
 
-Firelink Companion `2.2.10` is paired with [Firelink `1.6.3`](https://github.com/nimbold/Firelink/releases/tag/v1.6.3).
+Firelink Companion `2.2.11` is paired with [Firelink `1.6.5`](https://github.com/nimbold/Firelink/releases/tag/v1.6.5).
 
 Use the [latest Companion release](https://github.com/nimbold/Firelink-Extension/releases/latest) with the [latest Firelink release](https://github.com/nimbold/Firelink/releases/latest).
 
@@ -51,69 +51,37 @@ After installation:
 
 ## Features
 
-- ⬇️ **Download capture** sends new browser downloads to Firelink for review. The browser keeps the download until Firelink confirms receipt.
-- 🎯 **Capture rules** let you filter automatic captures by minimum file size, file extensions, or source domains from the Options page.
-- 🧲 **BitTorrent handoff** supports magnet links, remote `.torrent` files, and browser-local Torrent attachments. Pending Torrent captures stay paused while Firelink confirms receipt.
-- 🔗 **Batch links** from a page selection and optionally group them in a folder named after the page.
-- 🎬 **Fetch media** from the popup or context menu. Open a media page for review or send a direct HLS, DASH, or Smooth Streaming link.
-- 🔒 **Local pairing** signs requests and verifies the desktop app before handing off a download.
-- 🎨 **Popup & Options themes** include System, Light, Dark, Dracula, and Nord. The popup, Options page, and context menus follow the selected language, with RTL support for Hebrew and Persian.
-- 🧩 **Manifest V3** supports Firefox, Edge, Chromium browsers, and a macOS Safari preview.
+- ⬇️ **Download capture** — Send new browser downloads to Firelink automatically; the browser keeps the original file until Firelink confirms receipt.
+- 🎯 **Capture & exclusion rules** — Include or exclude automatic captures by minimum file size, file extensions, or domains, with JSON export and import in Options.
+- 📊 **Live transfers & quick controls** — View active downloads, live speed, and a toolbar count badge in the popup, with **Pause all**, **Resume all**, **Open app**, and speed limit toggles.
+- 🎬 **Fetch media & stream picker** — Discover HLS, DASH, and Smooth Streaming manifests (including embedded iframes), pick detected streams from the popup, or send direct links.
+- 🧲 **BitTorrent & Usenet handoff** — Send magnet links, `.torrent` files, browser-local torrents, and `.nzb` files while keeping pending captures paused until confirmed.
+- 🔗 **Batch links** — Grab selected links from a page and optionally group them in a folder named after the page.
+- ⌨️ **Keyboard shortcuts** — Press `Alt+Shift+M` to fetch media or `Alt+Shift+C` to toggle automatic capture (customizable in your browser's shortcut settings).
+- 🔒 **Signed local pairing** — Signs requests with HMAC bound to your active desktop session before handing off a download.
+- 🎨 **Themes & languages** — System, Light, Dark, Dracula, and Nord themes across 6 languages with RTL support for Hebrew and Persian.
+- 🧩 **Manifest V3** — Supports Firefox, Edge, Chromium browsers, and a macOS Safari preview.
 
-**Fetch media** sends the page right away. On browsers that provide document identity, Companion can watch that tab for up to eight seconds and send one matching stream to the same Add window. Direct links go straight to Firelink.
-
-For an embedded player, the context menu uses the frame as the source when a direct media URL is unavailable. On browsers without document identity, Firelink receives the page or frame URL. You can use **Fetch media** again after the initial handoff.
+**Fetch media** sends the page right away and, where supported, watches that tab for up to eight seconds to find matching streams (including embedded frames). Direct media links go straight to Firelink.
 
 ## Handoff and privacy
 
-- Ordinary captures may use browser cookies when the browser session requires them.
-- Page-based explicit media requests send the canonical page URL immediately
-  and may send one discovered manifest update tied to the same handoff.
-  Clicked-link Fetch actions send the selected link as the media source. Neither
-  path sends a raw browser `Cookie` header.
-- Discovery may include only `Accept`, `Accept-Language`, `Origin`, and
-  `User-Agent`, plus a validated `Referer` field. Credentials, custom token
-  headers, cookies, ranges, host headers, and hop-by-hop headers are removed.
-- Firelink handles media authentication through its configured media cookie source.
-- The bundled yt-dlp path can handle clear or non-DRM encrypted HLS such as
-  AES-128 when the manifest and key are legitimately accessible. DRM/CDM,
-  license-server, and other key workflows are unsupported; Firelink does not
-  bypass them.
-- The original browser download is kept unless Firelink confirms the handoff.
-- Torrent downloads remain paused until Firelink confirms receipt; ambiguous handoffs stay paused to avoid duplicate delivery.
-- Requests stay on the local machine. The extension does not send download data to a remote service.
-
-Two-phase media handoffs use Firelink desktop protocol version 7 or newer. If
-the desktop clearly rejects the initial request as a version mismatch before
-it could have been delivered, Companion retries once with the legacy protocol
-version 4 media payload. That older-desktop path sends the media page without
-the discovery update and stops observing the tab. If delivery of the first
-request is ambiguous, Companion does not retry, avoiding a duplicate handoff.
-Ordinary captures keep their existing protocol compatibility.
-
-Companion 2.2.7+ and Firelink 1.6.0+ bind signed requests to the current desktop session. Older paired desktop builds use the existing HMAC compatibility path.
+- **Cookies & headers:** Ordinary captures may forward browser cookies when a signed-in session is required. Explicit media fetches never send a raw `Cookie` header—discovery forwards only `Accept`, `Accept-Language`, `Origin`, `User-Agent`, and a validated `Referer`. Firelink handles media authentication through its own configured cookie source.
+- **Session-only stream list:** Detected streams shown in the popup (up to 12 per tab) stay in temporary browser memory, clear on tab navigation or close, and are never persisted to disk.
+- **Safe handoffs:** Original browser downloads stay intact until Firelink confirms receipt. Torrent captures remain paused on ambiguous delivery to avoid duplicates, and all traffic stays strictly on `127.0.0.1`.
+- **Protocol compatibility:** Companion `2.2.11` uses Firelink protocol v8 (with route-bound session signing) for live status, quick controls, and `.nzb` handoffs, while falling back cleanly for older paired desktop builds without risking duplicate deliveries.
 
 ### Browser permissions
 
-The extension requests access to all web pages because automatic capture runs
-at document start and browser cookies may be needed for authenticated ordinary
-downloads. It also uses the browser downloads, context-menu, storage, alarm,
-script-injection, notification, cookie, and non-blocking `webRequest` APIs
-listed in `manifest.json`. The webRequest listener records nothing unless you
-invoke a page-based Fetch media action that starts discovery, and then only
-for the active tab for at most eight seconds. A clicked-link Fetch action does
-not start request discovery.
-Those permissions support the features above; the extension sends handoff data
-only to the paired Firelink app on localhost.
+- **Host access (`<all_urls>`):** Needed for automatic download capture and session cookies on authenticated ordinary downloads.
+- **Browser APIs:** Uses `downloads`, `contextMenus`, `storage`, `alarms`, `scripting`, `notifications`, `cookies`, and non-blocking `webRequest`.
+- **Scoped discovery:** The `webRequest` listener stays idle until you trigger a page-based **Fetch media** action, observing only the active tab for at most eight seconds. All handoff data stays on localhost.
 
 ### Media capability boundary
 
-Firelink's existing bundled yt-dlp, FFmpeg, and QuickJS-ng engines remain the only
-media backend. Clear media and non-DRM encrypted HLS (for example, AES-128)
-may work when yt-dlp can legitimately access the manifest and key. DRM/CDM,
-license-server, and other protected-key workflows are intentionally unsupported
-and are not bypassed. This phase does not add subtitle or multiple-audio-track
-selection UI.
+Firelink's bundled yt-dlp, FFmpeg, and QuickJS-ng engines handle media downloads, including subtitle and audio-track selection in Firelink `1.6.5+`.
+
+Clear media and non-DRM encrypted HLS (such as AES-128) are supported when legitimately accessible; DRM/CDM, license-server, and protected-key workflows are intentionally unsupported.
 
 For the Edge store listing, see the [privacy policy](PRIVACY.md) and the [submission kit](store/edge/listing.md).
 

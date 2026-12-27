@@ -2,6 +2,41 @@
 
 All notable changes to Firelink Companion will be documented in this file.
 
+## [2.2.11] - 2026-12-27
+
+This release adds live transfer controls and a detected media stream picker in the popup, exclusion rules with JSON backup in Options, keyboard shortcuts, and Usenet `.nzb` handoff, along with smarter media discovery.
+
+### New features
+
+- **Live transfers, quick controls & toolbar badge**
+  - View active Firelink downloads and live transfer speed directly inside the extension popup, plus an active-download count badge on the toolbar icon.
+  - Control Firelink from your browser with **Pause all**, **Resume all**, **Open app**, and a quick **Speed limit** toggle.
+- **Detected media stream picker** (advancing [Firelink#40](https://github.com/nimbold/Firelink/issues/40))
+  - See video and audio streams detected on the active tab listed right inside the popup (held only in temporary session memory and cleared when you leave or close the tab).
+  - Send any detected stream directly to Firelink's Add window with one click.
+- **Capture exclusion rules & JSON backup**
+  - Skip automatic capture for small files under a size threshold, specific file extensions (such as `pdf`, `svg`, or `webp`), or excluded domains and subdomains while keeping **Capture all downloads** enabled.
+  - Export and import your capture rules and exclusions as JSON from the Options page.
+- **Keyboard shortcuts**
+  - Press `Alt+Shift+M` to fetch media from the active tab or `Alt+Shift+C` to toggle automatic download capture on or off, with desktop notifications confirming the change.
+  - Customize both shortcuts anytime in your browser's extension shortcut settings.
+- **Usenet `.nzb` handoff**
+  - Automatically detect `.nzb` downloads and links and forward them to Firelink's Add window while keeping the original browser download safe if handoff does not succeed.
+
+### Improvements
+
+- **Smarter media stream discovery** (advancing [Firelink#40](https://github.com/nimbold/Firelink/issues/40)): Prefer master HLS and DASH playlists over child variants, prioritize main video streams above subtitles, audio-only feeds, and ad/teaser clips, and discover streams inside embedded iframes more reliably.
+- **Cleaner popup and Options feedback**: Wrap long controls neatly inside the popup and show theme-aware confirmation feedback in Options.
+
+### Fixes
+
+- **Context-menu and tab focus reliability**: Prevent accidental duplicate handoffs when triggering a context-menu action rapidly, and avoid jumping back to an earlier tab while media discovery is active on another tab.
+- **Pairing token edits and site toggles**: Keep unsaved edits in the pairing token field from interrupting live connection checks, and surface an error if saving a per-site toggle fails.
+
+### Compatibility
+
+- Pair Companion `2.2.11` with [Firelink `1.6.5`](https://github.com/nimbold/Firelink/releases/tag/v1.6.5) from the [Firelink repository](https://github.com/nimbold/Firelink).
+
 ## [2.2.10] - 2026-12-22
 
 This patch release adds opt-in download capture rules with a dedicated Options page, clearer desktop connection statuses in the popup, and stronger magnet validation and Safari handoffs.
