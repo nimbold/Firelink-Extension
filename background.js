@@ -65,8 +65,18 @@ const MEDIA_PHASE_INITIAL = "initial";
 const MEDIA_PHASE_DISCOVERED = "discovered";
 const MEDIA_DISCOVERY_MAX_CANDIDATES = 64;
 const MEDIA_DISCOVERY_MAX_DOCUMENTS = 64;
+const MEDIA_DISCOVERY_MAX_PENDING_MIME_REQUESTS = 256;
 const MEDIA_DISCOVERY_MAX_HEADERS = 4;
 const MEDIA_DISCOVERY_MAX_HEADER_VALUE_LENGTH = 2048;
+const MEDIA_MANIFEST_KINDS = new Set(["m3u8", "mpd", "ism/manifest", "ism"]);
+const MEDIA_MANIFEST_CONTENT_TYPES = Object.freeze({
+  "application/vnd.apple.mpegurl": "m3u8",
+  "application/x-mpegurl": "m3u8",
+  "audio/mpegurl": "m3u8",
+  "audio/x-mpegurl": "m3u8",
+  "application/dash+xml": "mpd",
+  "application/vnd.ms-sstr+xml": "ism/manifest"
+});
 const MEDIA_DISCOVERY_SAFE_HEADER_NAMES = Object.freeze({
   accept: "Accept",
   "accept-language": "Accept-Language",
@@ -613,6 +623,56 @@ function normalizePageMediaURL(rawURL) {
   }
 }
 
+function mediaManifestKindFromContentType(rawContentType) {
+  if (typeof rawContentType !== "string") {
+    return null;
+  }
+  const essence = rawContentType.split(";")[0].trim().toLowerCase();
+  if (!essence) {
+    return null;
+  }
+  return Object.prototype.hasOwnProperty.call(MEDIA_MANIFEST_CONTENT_TYPES, essence)
+    ? MEDIA_MANIFEST_CONTENT_TYPES[essence]
+    : null;
+}
+
+function describeObservedMediaStream(rawURL) {
+  try {
+    const parsed = new URL(rawURL);
+    const originHost = parsed.hostname || "";
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const decodeSafe = segment => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        return segment;
+      }
+    };
+    let pathHint = "";
+    if (segments.length === 0) {
+      pathHint = originHost;
+    } else {
+      const last = decodeSafe(segments[segments.length - 1]);
+      const generic = /^(?:master|manifest|playlist|index|stream|live|hls|dash)(?:\.[a-z0-9]{2,5})?$/i.test(last)
+        || !last.includes(".");
+      if (generic && segments.length >= 2) {
+        const parent = decodeSafe(segments[segments.length - 2]);
+        pathHint = `${parent}/${last}`;
+      } else if (generic && originHost) {
+        pathHint = `${originHost}/${last}`;
+      } else {
+        pathHint = last;
+      }
+    }
+    if (pathHint.length > 80) {
+      pathHint = `${pathHint.slice(0, 77)}…`;
+    }
+    return { originHost, pathHint };
+  } catch {
+    return { originHost: "", pathHint: "" };
+  }
+}
+
 function mediaManifestKind(rawURL) {
   const normalizedURL = normalizePageMediaURL(rawURL);
   if (!normalizedURL) {
@@ -1107,7 +1167,13 @@ function mediaDirectoryScope(rawURL) {
 }
 
 function createMediaDiscoveryCandidate(rawURL, options = {}) {
-  const url = normalizeMediaManifestURL(rawURL);
+  const detectedKind = typeof options.detectedKind === "string"
+    && MEDIA_MANIFEST_KINDS.has(options.detectedKind)
+    ? options.detectedKind
+    : null;
+  const url = detectedKind
+    ? normalizePageMediaURL(rawURL)
+    : normalizeMediaManifestURL(rawURL);
   if (!url) {
     return null;
   }
@@ -1119,7 +1185,7 @@ function createMediaDiscoveryCandidate(rawURL, options = {}) {
   const masterRank = mediaMasterRank(url);
   return {
     url,
-    kind: mediaManifestKind(url),
+    kind: detectedKind || mediaManifestKind(url),
     priority: mediaCandidatePriority(url),
     masterRank,
     likelyMaster: masterRank > 0,
@@ -1247,11 +1313,13 @@ async function hydrateRecentObservedMediaFromSession() {
     const map = new Map();
     const items = Array.isArray(bucket?.items) ? bucket.items.slice(0, RECENT_OBSERVED_MEDIA_MAX_PER_TAB) : [];
     for (const item of items) {
-      const url = normalizeMediaManifestURL(item?.url);
+      const hasKnownKind = typeof item?.kind === "string" && MEDIA_MANIFEST_KINDS.has(item.kind);
+      const url = normalizeMediaManifestURL(item?.url)
+        || (hasKnownKind ? normalizePageMediaURL(item?.url) : null);
       if (!url) continue;
       map.set(url, {
         url,
-        kind: item.kind || mediaManifestKind(url) || "media",
+        kind: (hasKnownKind ? item.kind : mediaManifestKind(url)) || "media",
         referer: normalizeObservedMediaReferer(item.referer, pageUrl),
         headers: normalizeSafeMediaHeaders(item.headers),
         masterRank: mediaMasterRank(url),
@@ -1350,11 +1418,16 @@ function getObservedMediaStreamsForTab(tabId, pageUrl) {
       if (lr !== rr) return rr - lr;
       return right.sequence - left.sequence;
     })
-    .map(item => ({
-      url: item.url,
-      kind: item.kind,
-      master: item.master
-    }));
+    .map(item => {
+      const info = describeObservedMediaStream(item.url);
+      return {
+        url: item.url,
+        kind: item.kind,
+        master: item.master,
+        originHost: info.originHost,
+        pathHint: info.pathHint
+      };
+    });
 }
 
 function updateActionBadge(activeCount) {
@@ -1575,6 +1648,7 @@ function finishMediaDiscoverySession(session) {
   if (activeMediaDiscoverySessions.get(session.tabId) === session) {
     activeMediaDiscoverySessions.delete(session.tabId);
   }
+  session.pendingMimeRequests?.clear();
   uninstallMediaDiscoveryObserver(session.tabId);
 
   const candidate = Array.from(session.candidates.values())
@@ -1621,6 +1695,7 @@ function cancelMediaDiscoverySession(session) {
   session.invalidated = true;
   session.candidates.clear();
   session.pendingSnapshotURLs.length = 0;
+  session.pendingMimeRequests?.clear();
   clearObservedMediaForTab(session.tabId);
   finishMediaDiscoverySession(session);
 }
@@ -1633,35 +1708,11 @@ function cancelMediaDiscoveryForTab(tabId) {
   cancelMediaDiscoverySession(activeMediaDiscoverySessions.get(normalizedTabId));
 }
 
-function observeMediaRequest(details) {
-  const tabId = mediaDiscoveryTabId(details?.tabId);
-  if (tabId === null) {
-    return;
-  }
-  const session = activeMediaDiscoverySessions.get(tabId);
-  if (!session || session.closed) {
-    return;
-  }
+function routeObservedMediaCandidate(session, details, candidate) {
   const requestWindowId = mediaDiscoveryWindowId(details?.windowId);
-  if (session.windowId !== null
-    && requestWindowId !== null
-    && session.windowId !== requestWindowId) {
-    return;
-  }
-  if (Date.now() >= session.expiresAt) {
-    finishMediaDiscoverySession(session);
-    return;
-  }
-
   const frameId = mediaDiscoveryFrameId(details?.frameId);
   const documentId = mediaDiscoveryDocumentId(details?.documentId);
   const frameURL = normalizePageMediaURL(details?.documentUrl);
-  const candidate = createMediaDiscoveryCandidate(details.url, {
-    frameId,
-    headers: details.requestHeaders,
-    referer: rawMediaHeaderValue(details.requestHeaders, "referer"),
-    fallbackReferer: session.fallbackReferer
-  });
   if (session.targetFrameId !== null && frameId === session.targetFrameId) {
     const awaitingTargetBinding = !session.snapshotSettled
       || (session.targetDocumentToken
@@ -1750,6 +1801,128 @@ function observeMediaRequest(details) {
     return;
   }
   mergeMediaDiscoveryCandidate(session, candidate);
+}
+
+function observeMediaRequest(details) {
+  const tabId = mediaDiscoveryTabId(details?.tabId);
+  if (tabId === null) {
+    return;
+  }
+  const session = activeMediaDiscoverySessions.get(tabId);
+  if (!session || session.closed) {
+    return;
+  }
+  const requestWindowId = mediaDiscoveryWindowId(details?.windowId);
+  if (session.windowId !== null
+    && requestWindowId !== null
+    && session.windowId !== requestWindowId) {
+    return;
+  }
+  if (Date.now() >= session.expiresAt) {
+    finishMediaDiscoverySession(session);
+    return;
+  }
+
+  const frameId = mediaDiscoveryFrameId(details?.frameId);
+  const candidate = createMediaDiscoveryCandidate(details.url, {
+    frameId,
+    headers: details.requestHeaders,
+    referer: rawMediaHeaderValue(details.requestHeaders, "referer"),
+    fallbackReferer: session.fallbackReferer
+  });
+  if (!candidate
+    && typeof details?.requestId === "string"
+    && details.requestId
+    && session.pendingMimeRequests
+    && normalizePageMediaURL(details.url)) {
+    if (session.pendingMimeRequests.size >= MEDIA_DISCOVERY_MAX_PENDING_MIME_REQUESTS) {
+      const oldestKey = session.pendingMimeRequests.keys().next().value;
+      if (oldestKey !== undefined) {
+        session.pendingMimeRequests.delete(oldestKey);
+      }
+    }
+    session.pendingMimeRequests.set(details.requestId, {
+      url: details.url,
+      frameId,
+      documentId: details?.documentId,
+      parentDocumentId: details?.parentDocumentId,
+      documentUrl: details?.documentUrl,
+      originUrl: details?.originUrl,
+      windowId: details?.windowId,
+      headers: normalizeSafeMediaHeaders(details.requestHeaders),
+      referer: normalizeObservedMediaReferer(rawMediaHeaderValue(details.requestHeaders, "referer"))
+    });
+  }
+  routeObservedMediaCandidate(session, details, candidate);
+}
+
+function observeMediaResponseHeaders(details) {
+  const tabId = mediaDiscoveryTabId(details?.tabId);
+  if (tabId === null) {
+    return;
+  }
+  const session = activeMediaDiscoverySessions.get(tabId);
+  if (!session || session.closed) {
+    return;
+  }
+  const requestId = typeof details?.requestId === "string" ? details.requestId : "";
+  const rawPending = requestId && session.pendingMimeRequests
+    ? session.pendingMimeRequests.get(requestId) || null
+    : null;
+  if (requestId && session.pendingMimeRequests) {
+    session.pendingMimeRequests.delete(requestId);
+  }
+  // Only inherit request headers/referer when the URL matches; an HTTP
+  // redirect reusing `requestId` must never carry pre-redirect Origin/Referer
+  // onto a post-redirect URL on another origin.
+  const pending = rawPending && (!rawPending.url || rawPending.url === details?.url)
+    ? rawPending
+    : null;
+  const requestWindowId = mediaDiscoveryWindowId(details?.windowId ?? pending?.windowId);
+  if (session.windowId !== null
+    && requestWindowId !== null
+    && session.windowId !== requestWindowId) {
+    return;
+  }
+  if (Date.now() >= session.expiresAt) {
+    finishMediaDiscoverySession(session);
+    return;
+  }
+  if (typeof details?.statusCode === "number"
+    && (details.statusCode < 200 || details.statusCode >= 300)) {
+    return;
+  }
+  // Skip URLs already classified by extension in observeMediaRequest.
+  if (mediaManifestKind(details?.url)) {
+    return;
+  }
+  const detectedKind = mediaManifestKindFromContentType(
+    rawMediaHeaderValue(details?.responseHeaders, "content-type")
+  );
+  if (!detectedKind) {
+    return;
+  }
+  const mergedDetails = {
+    tabId,
+    windowId: details?.windowId ?? pending?.windowId,
+    frameId: details?.frameId ?? pending?.frameId,
+    documentId: details?.documentId ?? pending?.documentId,
+    parentDocumentId: details?.parentDocumentId ?? pending?.parentDocumentId,
+    documentUrl: details?.documentUrl ?? pending?.documentUrl,
+    originUrl: details?.originUrl ?? pending?.originUrl,
+    url: details?.url
+  };
+  const candidate = createMediaDiscoveryCandidate(details?.url, {
+    detectedKind,
+    frameId: mediaDiscoveryFrameId(mergedDetails.frameId),
+    headers: pending?.headers,
+    referer: pending?.referer,
+    fallbackReferer: session.fallbackReferer
+  });
+  if (!candidate) {
+    return;
+  }
+  routeObservedMediaCandidate(session, mergedDetails, candidate);
 }
 
 function normalizeMediaSnapshotURLs(value) {
@@ -2086,6 +2259,7 @@ function startMediaDiscoverySession(options = {}) {
     pendingDocumentRequests: [],
     pendingTargetFrameRequests: [],
     pendingInjectedFrameDocuments: null,
+    pendingMimeRequests: new Map(),
     candidates: new Map(),
     closed: false,
     invalidated: false,
@@ -2263,6 +2437,7 @@ function installMediaDiscoveryObserver(session) {
 
   const filter = { urls: ["http://*/*", "https://*/*"], tabId };
   const listener = details => observeMediaRequest(details);
+  const registered = [];
   try {
     // Request-header observation is non-blocking and is registered only while
     // a user-triggered discovery session is active. Do not request
@@ -2270,17 +2445,35 @@ function installMediaDiscoveryObserver(session) {
     // any credential-bearing headers exposed by that flag are discarded by
     // observeMediaRequest and are never persisted or forwarded.
     event.addListener(listener, filter, ["requestHeaders", "extraHeaders"]);
-    mediaDiscoveryObserverRegistrations.set(tabId, { event, listener });
+    registered.push({ event, listener });
   } catch (error) {
     // Firefox versions that do not accept extraHeaders still support the
     // non-blocking requestHeaders signal. Retry with the portable subset; if
     // that also fails, the Fetch media action falls back to the page URL.
     try {
       event.addListener(listener, filter, ["requestHeaders"]);
-      mediaDiscoveryObserverRegistrations.set(tabId, { event, listener });
+      registered.push({ event, listener });
     } catch (fallbackError) {
       // The Fetch media action will fall back to the canonical page URL.
     }
+  }
+
+  // Non-blocking response Content-Type inspection during the same bounded 8s
+  // discovery window enables detecting extensionless HLS/DASH/ISM manifests
+  // without reading response bodies or persisting cookies/credentials.
+  const responseEvent = chrome.webRequest?.onHeadersReceived;
+  if (registered.length > 0 && responseEvent?.addListener) {
+    const responseListener = details => observeMediaResponseHeaders(details);
+    try {
+      responseEvent.addListener(responseListener, filter, ["responseHeaders"]);
+      registered.push({ event: responseEvent, listener: responseListener });
+    } catch (responseError) {
+      // Extensionless MIME detection is optional; URL-based matching remains active.
+    }
+  }
+
+  if (registered.length > 0) {
+    mediaDiscoveryObserverRegistrations.set(tabId, registered);
   }
 }
 
@@ -2289,16 +2482,19 @@ function uninstallMediaDiscoveryObserver(tabId) {
   const registrations = normalizedTabId === null
     ? Array.from(mediaDiscoveryObserverRegistrations.entries())
     : [[normalizedTabId, mediaDiscoveryObserverRegistrations.get(normalizedTabId)]];
-  for (const [registrationTabId, registration] of registrations) {
-    if (!registration) {
+  for (const [registrationTabId, entry] of registrations) {
+    if (!entry) {
       continue;
     }
     mediaDiscoveryObserverRegistrations.delete(registrationTabId);
-    try {
-      registration.event.removeListener?.(registration.listener);
-    } catch (error) {
-      // The discovery state is still closed; a browser-specific listener
-      // teardown failure must not keep request metadata in the session.
+    const list = Array.isArray(entry) ? entry : [entry];
+    for (const registration of list) {
+      try {
+        registration.event.removeListener?.(registration.listener);
+      } catch (error) {
+        // The discovery state is still closed; a browser-specific listener
+        // teardown failure must not keep request metadata in the session.
+      }
     }
   }
 }

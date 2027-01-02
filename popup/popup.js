@@ -273,11 +273,20 @@ document.addEventListener('DOMContentLoaded', () => {
     return `↓ ${Math.round(bps)} B/s`;
   };
 
-  const formatStreamLabel = (rawUrl) => {
+  const formatStreamLabel = (stream) => {
+    if (stream && typeof stream === 'object' && typeof stream.pathHint === 'string' && stream.pathHint.trim()) {
+      return stream.pathHint.trim();
+    }
+    const rawUrl = typeof stream === 'string' ? stream : stream?.url || '';
     try {
       const parsed = new URL(rawUrl);
       const segments = parsed.pathname.split('/').filter(Boolean);
-      return segments.length > 0 ? decodeURIComponent(segments[segments.length - 1]) : parsed.hostname;
+      if (segments.length === 0) return parsed.hostname;
+      const last = decodeURIComponent(segments[segments.length - 1]);
+      if (/^(?:master|manifest|playlist|index|stream|live)(?:\.[a-z0-9]{2,5})?$/i.test(last) && segments.length >= 2) {
+        return `${decodeURIComponent(segments[segments.length - 2])}/${last}`;
+      }
+      return last;
     } catch (error) {
       return rawUrl;
     }
@@ -301,12 +310,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
       const badge = document.createElement('span');
       badge.className = 'stream-badge';
-      badge.textContent = (stream.kind || 'media').toUpperCase();
+      const kindLabel = (stream.kind || 'media').toUpperCase();
+      badge.textContent = stream.master ? `${kindLabel} · MASTER` : kindLabel;
 
       const label = document.createElement('span');
       label.className = 'stream-label';
       label.dir = 'ltr';
-      label.textContent = formatStreamLabel(stream.url);
+      label.textContent = formatStreamLabel(stream);
       label.title = stream.url;
 
       const sendBtn = document.createElement('button');

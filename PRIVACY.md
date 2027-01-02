@@ -11,9 +11,10 @@ Depending on the feature you enable or use, Firelink Companion can access:
 - Browser download details such as a URL, filename, referrer, state, and download identifier.
 - The current page URL, page title, selected links, magnet links, and torrent links when you invoke a context-menu or popup action.
 - During an explicit **Fetch media** action, candidate HTTP(S) manifest request
-  URLs and selected request context from the active tab for a bounded period
-  of up to eight seconds. The selected context is limited to `Accept`, `Accept-Language`,
-  `Origin`, `User-Agent`, and a validated `Referer`.
+  URLs, selected request context, and response `Content-Type` headers from the
+  active tab for a bounded period of up to eight seconds. The selected request
+  context is limited to `Accept`, `Accept-Language`, `Origin`, `User-Agent`,
+  and a validated `Referer`. Response bodies and key files are never read.
 - Browser cookies for an automatic ordinary download when the signed-in browser session is needed to preserve that download.
 - A local pairing token, capture settings, language, theme, and pending handoff state in browser extension storage.
 
@@ -28,12 +29,14 @@ that action and does not alter, block, or replay browser requests.
 This information is used only to send a download or media handoff that you requested, or an automatic browser download that you enabled, to the Firelink desktop application. Captured requests open Firelink's Add window so you can review them before starting or queuing a download.
 
 Explicit **Fetch media** requests combine a content-script snapshot of visible
-media resources with newly observed requests and send at most one HTTP(S)
-manifest URL (`.m3u8`, `.mpd`, `.ism`, or `.ism/manifest`) to Firelink. If no
-manifest is visible, they send the canonical page URL. They do not send a raw
-browser `Cookie` header. Cookie, authorization, proxy, range, host,
-hop-by-hop, and custom token headers are not forwarded. Firelink obtains media
-authentication through its configured media cookie source.
+media resources with newly observed requests (matched by manifest URL path or
+response `Content-Type` such as `application/vnd.apple.mpegurl`,
+`application/dash+xml`, or `application/vnd.ms-sstr+xml`) and send at most one
+HTTP(S) manifest URL to Firelink. If no manifest is visible, they send the
+canonical page URL. They do not send a raw browser `Cookie` header. Cookie,
+authorization, proxy, range, host, hop-by-hop, and custom token headers are not
+forwarded. Firelink obtains media authentication through its configured media
+cookie source.
 
 Discovery is user-triggered, active-tab-only, bounded to eight seconds, and
 does not reload the page or fetch manifest bodies or key files. Observed

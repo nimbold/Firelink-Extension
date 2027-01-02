@@ -1071,9 +1071,11 @@ test("popup locks ambiguous observed stream sends and maps control 426 to update
   domReady();
   await new Promise(resolve => setTimeout(resolve, 20));
 
-  // Verify RTL BiDi isolation on stream label and transfer stat.
+  // Verify RTL BiDi isolation, MASTER badge, and pathHint formatting on stream row.
   const streamRow = elements.get("detected-streams-list").children[0];
+  assert.equal(streamRow.children[0].textContent, "HLS · MASTER");
   assert.equal(streamRow.children[1].dir, "ltr");
+  assert.equal(streamRow.children[1].textContent, "master.m3u8");
   const transferTop = elements.get("transfers-list").children[0].children[0];
   assert.equal(transferTop.children[1].dir, "ltr");
 

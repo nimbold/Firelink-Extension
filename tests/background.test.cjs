@@ -33,6 +33,8 @@ function createBackgroundContext(signedFetch, options = {}) {
   const webRequestListeners = [];
   const webRequestRegistrations = [];
   const webRequestRegistrationHistory = [];
+  const webRequestResponseListeners = [];
+  const webRequestResponseRegistrations = [];
   let webRequestAddAttempts = 0;
   const listeners = {};
   const observedDownloads = new Map();
@@ -134,6 +136,19 @@ function createBackgroundContext(signedFetch, options = {}) {
           if (index >= 0) {
             webRequestListeners.splice(index, 1);
             webRequestRegistrations.splice(index, 1);
+          }
+        }
+      },
+      onHeadersReceived: {
+        addListener(listener, filter, extraInfoSpec) {
+          webRequestResponseListeners.push(listener);
+          webRequestResponseRegistrations.push({ filter, extraInfoSpec });
+        },
+        removeListener(listener) {
+          const index = webRequestResponseListeners.indexOf(listener);
+          if (index >= 0) {
+            webRequestResponseListeners.splice(index, 1);
+            webRequestResponseRegistrations.splice(index, 1);
           }
         }
       }
@@ -538,6 +553,8 @@ function createBackgroundContext(signedFetch, options = {}) {
     webRequestListeners,
     webRequestRegistrations,
     webRequestRegistrationHistory,
+    webRequestResponseListeners,
+    webRequestResponseRegistrations,
     listeners,
     getPendingCaptures: () => persistedPendingCaptures
   };
@@ -7625,4 +7642,214 @@ test("sendObservedMediaStream reports ambiguous delivery and deduplicates concur
   resolveSend(false);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(JSON.parse(JSON.stringify(firstReply)), { ok: false, ambiguous: true });
+});
+
+test("media discovery detects extensionless HLS/DASH/ISM manifests via onHeadersReceived Content-Type and strips credentials", async () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  const session = vm.runInContext(
+    `startMediaDiscoverySession({ tabId: 42, windowId: 1, fallbackURL: "https://video.example/watch" })`,
+    fixture.context
+  );
+  assert.equal(fixture.webRequestListeners.length, 1);
+  assert.equal(fixture.webRequestResponseListeners.length, 1);
+  assert.deepEqual(
+    Array.from(fixture.webRequestResponseRegistrations[0].extraInfoSpec),
+    ["responseHeaders"]
+  );
+
+  // Bind the top-frame document identity first.
+  vm.runInContext(
+    `bindMediaDiscoveryDocument(activeMediaDiscoverySessions.get(42), "doc-top-1", 0, 1)`,
+    fixture.context
+  );
+
+  // Fire onBeforeSendHeaders for an extensionless stream URL with sensitive headers.
+  fixture.webRequestListeners[0]({
+    requestId: "req-hls-1",
+    tabId: 42,
+    windowId: 1,
+    frameId: 0,
+    documentId: "doc-top-1",
+    documentUrl: "https://video.example/watch",
+    url: "https://cdn.example/api/v2/stream?token=abc",
+    requestHeaders: [
+      { name: "Referer", value: "https://video.example/watch" },
+      { name: "Origin", value: "https://video.example" },
+      { name: "Cookie", value: "session=top-secret" },
+      { name: "Authorization", value: "Bearer top-secret" }
+    ]
+  });
+
+  // Not yet classified before response Content-Type arrives.
+  assert.equal(session.candidates.size, 0);
+
+  // Non-2xx response or non-manifest MIME must be ignored.
+  fixture.webRequestResponseListeners[0]({
+    requestId: "req-err-403",
+    tabId: 42,
+    windowId: 1,
+    frameId: 0,
+    documentId: "doc-top-1",
+    statusCode: 403,
+    url: "https://cdn.example/api/v2/blocked",
+    responseHeaders: [{ name: "Content-Type", value: "application/vnd.apple.mpegurl" }]
+  });
+  fixture.webRequestResponseListeners[0]({
+    requestId: "req-mp4",
+    tabId: 42,
+    windowId: 1,
+    frameId: 0,
+    documentId: "doc-top-1",
+    statusCode: 200,
+    url: "https://cdn.example/api/v2/segment",
+    responseHeaders: [{ name: "Content-Type", value: "video/mp4" }]
+  });
+  assert.equal(session.candidates.size, 0);
+
+  // 200 HLS Content-Type promotes the extensionless URL with safe headers only.
+  fixture.webRequestResponseListeners[0]({
+    requestId: "req-hls-1",
+    tabId: 42,
+    windowId: 1,
+    frameId: 0,
+    documentId: "doc-top-1",
+    statusCode: 200,
+    url: "https://cdn.example/api/v2/stream?token=abc",
+    responseHeaders: [{ name: "Content-Type", value: "application/vnd.apple.mpegurl; charset=utf-8" }]
+  });
+
+  // Also test DASH and Smooth Streaming MIME types.
+  fixture.webRequestResponseListeners[0]({
+    requestId: "req-dash-2",
+    tabId: 42,
+    windowId: 1,
+    frameId: 0,
+    documentId: "doc-top-1",
+    statusCode: 200,
+    url: "https://cdn.example/live/feed?fmt=dash",
+    responseHeaders: [{ name: "Content-Type", value: "application/dash+xml" }]
+  });
+  fixture.webRequestResponseListeners[0]({
+    requestId: "req-ism-3",
+    tabId: 42,
+    windowId: 1,
+    frameId: 0,
+    documentId: "doc-top-1",
+    statusCode: 200,
+    url: "https://cdn.example/smooth/channel",
+    responseHeaders: [{ name: "Content-Type", value: "application/vnd.ms-sstr+xml" }]
+  });
+
+  const hlsCandidate = session.candidates.get("https://cdn.example/api/v2/stream?token=abc");
+  assert.ok(hlsCandidate);
+  assert.equal(hlsCandidate.kind, "m3u8");
+  assert.equal(hlsCandidate.referer, "https://video.example/watch");
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(hlsCandidate.headers)),
+    [{ name: "Origin", value: "https://video.example" }]
+  );
+  assert.equal(session.candidates.get("https://cdn.example/live/feed?fmt=dash")?.kind, "mpd");
+  assert.equal(session.candidates.get("https://cdn.example/smooth/channel")?.kind, "ism/manifest");
+
+  const observed = JSON.parse(JSON.stringify(
+    vm.runInContext(`getObservedMediaStreamsForTab(42, "https://video.example/watch")`, fixture.context)
+  ));
+  const hlsObserved = observed.find(item => item.url === "https://cdn.example/api/v2/stream?token=abc");
+  assert.ok(hlsObserved);
+  assert.equal(hlsObserved.kind, "m3u8");
+  assert.equal(hlsObserved.originHost, "cdn.example");
+  assert.equal(hlsObserved.pathHint, "v2/stream");
+
+  // Closing the session removes BOTH webRequest listeners and clears pendingMimeRequests.
+  vm.runInContext(`finishMediaDiscoverySession(activeMediaDiscoverySessions.get(42))`, fixture.context);
+  await session.promise;
+  assert.equal(fixture.webRequestListeners.length, 0);
+  assert.equal(fixture.webRequestResponseListeners.length, 0);
+  assert.equal(session.pendingMimeRequests.size, 0);
+});
+
+test("onHeadersReceived MIME detection enforces document-identity fencing against foreign documents", async () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  const session = vm.runInContext(
+    `startMediaDiscoverySession({ tabId: 42, windowId: 1, fallbackURL: "https://video.example/watch" })`,
+    fixture.context
+  );
+  vm.runInContext(
+    `bindMediaDiscoveryDocument(activeMediaDiscoverySessions.get(42), "doc-top-1", 0, 1)`,
+    fixture.context
+  );
+
+  // Unbound / foreign iframe documentId must NOT be promoted into the active session.
+  fixture.webRequestResponseListeners[0]({
+    requestId: "req-foreign",
+    tabId: 42,
+    windowId: 1,
+    frameId: 5,
+    documentId: "doc-foreign-99",
+    parentDocumentId: "doc-other-root",
+    statusCode: 200,
+    url: "https://evil.example/api/stream",
+    responseHeaders: [{ name: "Content-Type", value: "application/vnd.apple.mpegurl" }]
+  });
+  // Unbound service-worker request (no documentId after documentIdSupported=true) must be ignored.
+  fixture.webRequestResponseListeners[0]({
+    requestId: "req-sw",
+    tabId: 42,
+    windowId: 1,
+    frameId: -1,
+    statusCode: 200,
+    url: "https://sw.example/api/manifest",
+    responseHeaders: [{ name: "Content-Type", value: "application/dash+xml" }]
+  });
+
+  assert.equal(session.candidates.size, 0);
+  vm.runInContext(`cancelMediaDiscoverySession(activeMediaDiscoverySessions.get(42))`, fixture.context);
+  await session.promise;
+});
+
+test("onHeadersReceived does not leak pre-redirect Origin or Referer when requestId is reused across URLs", async () => {
+  const fixture = createBackgroundContext(async () => ({ ok: true }));
+  const session = vm.runInContext(
+    `startMediaDiscoverySession({ tabId: 42, windowId: 1, fallbackURL: "https://video.example/watch" })`,
+    fixture.context
+  );
+  vm.runInContext(
+    `bindMediaDiscoveryDocument(activeMediaDiscoverySessions.get(42), "doc-top-1", 0, 1)`,
+    fixture.context
+  );
+
+  // Original request on origin A stores headers under requestId "req-redir".
+  fixture.webRequestListeners[0]({
+    requestId: "req-redir",
+    tabId: 42,
+    windowId: 1,
+    frameId: 0,
+    documentId: "doc-top-1",
+    documentUrl: "https://video.example/watch",
+    url: "https://site-a.example/redirect",
+    requestHeaders: [
+      { name: "Origin", value: "https://site-a.example" },
+      { name: "Referer", value: "https://site-a.example/private" }
+    ]
+  });
+
+  // Response arrives for a different URL on origin B reusing "req-redir".
+  fixture.webRequestResponseListeners[0]({
+    requestId: "req-redir",
+    tabId: 42,
+    windowId: 1,
+    frameId: 0,
+    documentId: "doc-top-1",
+    statusCode: 200,
+    url: "https://cdn-b.example/api/live",
+    responseHeaders: [{ name: "Content-Type", value: "application/vnd.apple.mpegurl" }]
+  });
+
+  const candidate = session.candidates.get("https://cdn-b.example/api/live");
+  assert.ok(candidate);
+  assert.deepEqual(JSON.parse(JSON.stringify(candidate.headers)), []);
+  assert.equal(candidate.referer, "https://video.example/watch");
+
+  vm.runInContext(`finishMediaDiscoverySession(activeMediaDiscoverySessions.get(42))`, fixture.context);
+  await session.promise;
 });
